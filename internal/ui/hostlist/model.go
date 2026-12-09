@@ -1,0 +1,635 @@
+package hostlist
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/list"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"stui/internal/sshconfig"
+	"stui/internal/sshkey"
+	"stui/internal/ui/theme"
+)
+
+var (
+	warningBannerStyle = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#FFAF00")).
+		Background(lipgloss.Color("#3A2A00")).
+		Padding(0, 1).
+		MarginBottom(1)
+)
+
+// Tab represents the active management tab.
+type Tab int
+
+const (
+	// TabHosts represents the SSH Host Management tab.
+	TabHosts Tab = iota
+	// TabKeys represents the SSH Keys and Identities tab.
+	TabKeys
+)
+
+// DialogState indicates which modal dialog is currently visible.
+type DialogState int
+
+const (
+	DialogNone DialogState = iota
+	DialogHostForm
+	DialogKeyGen
+	DialogViewKey
+	DialogConfirmDelete
+	DialogImportYubiKey
+	DialogPickIdentity
+	DialogAssignKey
+)
+
+// Model represents the Host and Key Management component.
+type Model struct {
+	activeTab    Tab
+	activeDialog DialogState
+
+	hostList list.Model
+	keyList  list.Model
+
+	hosts      []sshconfig.HostEntry
+	keys       []sshkey.SSHKey
+	warnings   []sshconfig.ValidationWarning
+	configPath string
+	keyDir     string
+
+	// Modals
+	hostDialog         HostFormDialog
+	keyGenDialog       KeyGenDialog
+	viewKeyDialog      ViewKeyDialog
+	confirmDialog      ConfirmDeleteDialog
+	yubiKeyDialog      ImportYubiKeyDialog
+	pickIdentityDialog PickIdentityDialog
+	assignKeyDialog    AssignKeyToHostDialog
+
+	width  int
+	height int
+	err    error
+}
+
+// New creates and initializes a Host and Key Manager Model.
+func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Model {
+	if width <= 0 {
+		width = 80
+	}
+	if height <= 0 {
+		height = 24
+	}
+
+	// 1. Hosts List
+	hostItems := make([]list.Item, len(hosts))
+	for i, h := range hosts {
+		hostItems[i] = HostItem{Host: h}
+	}
+
+	hostDelegate := HostDelegate{}
+	hl := list.New(hostItems, hostDelegate, width, height)
+	hl.SetShowTitle(false)
+	hl.SetShowStatusBar(true)
+	hl.SetFilteringEnabled(true)
+	hl.SetShowHelp(false)
+
+	hl.AdditionalShortHelpKeys = func() []key.Binding {
+		return []key.Binding{
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect")),
+			key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add host")),
+			key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit host")),
+			key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "pick identity")),
+			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete host")),
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "keys tab")),
+			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
+		}
+	}
+
+	// 2. Keys List
+	keyDelegate := KeyDelegate{}
+	kl := list.New([]list.Item{}, keyDelegate, width, height)
+	kl.SetShowTitle(false)
+	kl.SetShowStatusBar(true)
+	kl.SetFilteringEnabled(true)
+	kl.SetShowHelp(false)
+
+	kl.AdditionalShortHelpKeys = func() []key.Binding {
+		return []key.Binding{
+			key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "generate key")),
+			key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy pubkey")),
+			key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "import yubikey")),
+			key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "assign to host")),
+			key.NewBinding(key.WithKeys("v", "enter"), key.WithHelp("v/enter", "view pubkey")),
+			key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "add to agent")),
+			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete key")),
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "hosts tab")),
+			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
+		}
+	}
+
+	keyDir := sshkey.DefaultKeyDir()
+
+	m := Model{
+		activeTab:    TabHosts,
+		activeDialog: DialogNone,
+		hostList:     hl,
+		keyList:      kl,
+		hosts:        hosts,
+		configPath:   configPath,
+		keyDir:       keyDir,
+		width:        width,
+		height:       height,
+	}
+
+	return m
+}
+
+// Init initializes the component commands.
+func (m Model) Init() tea.Cmd {
+	return m.ReloadKeysCmd()
+}
+
+// ActiveTab returns the currently selected tab.
+func (m Model) ActiveTab() Tab {
+	return m.activeTab
+}
+
+// SetActiveTab sets the currently active tab.
+func (m *Model) SetActiveTab(tab Tab) {
+	m.activeTab = tab
+}
+
+// IsDialogOpen reports whether any modal dialog is currently active.
+func (m Model) IsDialogOpen() bool {
+	return m.activeDialog != DialogNone
+}
+
+// IsFiltering returns true if either host or key list search filter is currently active.
+func (m Model) IsFiltering() bool {
+	if m.activeTab == TabHosts {
+		return m.hostList.FilterState() == list.Filtering
+	}
+	return m.keyList.FilterState() == list.Filtering
+}
+
+// Update handles incoming messages and events.
+func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.SetSize(msg.Width, msg.Height)
+
+	case SetHostStateMsg:
+		m.SetHostState(msg.Alias, msg.State)
+
+	case HostsLoadedMsg:
+		m.SetHosts(msg.Hosts)
+		m.SetWarnings(msg.Warnings)
+
+	case KeysLoadedMsg:
+		m.SetKeys(msg.Keys)
+
+	case ReloadMsg:
+		return m, tea.Batch(m.ReloadCmd(), m.ReloadKeysCmd())
+	}
+
+	// 1. Route events to active Modal Dialog if open
+	if m.activeDialog != DialogNone {
+		return m.updateDialog(msg)
+	}
+
+	// 2. Normal tab and list navigation
+	if keyMsg, ok := msg.(tea.KeyMsg); ok {
+		// When filter input is active, delegate typing to active list model
+		if m.activeTab == TabHosts && m.hostList.FilterState() == list.Filtering {
+			var cmd tea.Cmd
+			m.hostList, cmd = m.hostList.Update(msg)
+			return m, cmd
+		}
+		if m.activeTab == TabKeys && m.keyList.FilterState() == list.Filtering {
+			var cmd tea.Cmd
+			m.keyList, cmd = m.keyList.Update(msg)
+			return m, cmd
+		}
+
+		switch keyMsg.String() {
+		case "tab":
+			if m.activeTab == TabHosts {
+				m.activeTab = TabKeys
+			} else {
+				m.activeTab = TabHosts
+			}
+			return m, nil
+
+		case "r":
+			return m, tea.Batch(m.ReloadCmd(), m.ReloadKeysCmd())
+		}
+
+		// Tab-specific keybindings
+		if m.activeTab == TabHosts {
+			switch keyMsg.String() {
+			case "enter":
+				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+					return m, func() tea.Msg {
+						return ConnectMsg{Host: item.Host}
+					}
+				}
+
+			case "a", "n":
+				// Open Add Host dialog
+				m.hostDialog = NewHostFormDialog(nil, m.keys)
+				m.activeDialog = DialogHostForm
+				return m, nil
+
+			case "e":
+				// Open Edit Host dialog
+				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+					m.hostDialog = NewHostFormDialog(&item.Host, m.keys)
+					m.activeDialog = DialogHostForm
+					return m, nil
+				}
+
+			case "i":
+				// Open Pick Identity Key dialog
+				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+					m.pickIdentityDialog = NewPickIdentityDialog(item.Host.Alias, m.keys)
+					m.activeDialog = DialogPickIdentity
+					return m, nil
+				}
+
+			case "x", "d":
+				// Open Confirm Delete Host dialog
+				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+					m.confirmDialog = NewConfirmDeleteDialog("Delete SSH Host", item.Host.Alias, false)
+					m.activeDialog = DialogConfirmDelete
+					return m, nil
+				}
+			}
+		} else if m.activeTab == TabKeys {
+			switch keyMsg.String() {
+			case "a", "n":
+				// Open KeyGen dialog
+				m.keyGenDialog = NewKeyGenDialog()
+				m.activeDialog = DialogKeyGen
+				return m, nil
+
+			case "c", "y":
+				// Copy public key to clipboard directly from list
+				if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+					return m, func() tea.Msg {
+						return CopyPublicKeyMsg{Key: item.Key}
+					}
+				}
+
+			case "i":
+				// Open Import YubiKey dialog
+				m.yubiKeyDialog = NewImportYubiKeyDialog(m.keyDir)
+				m.activeDialog = DialogImportYubiKey
+				return m, nil
+
+			case "s", "u":
+				// Open Assign Key to Host dialog
+				if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+					m.assignKeyDialog = NewAssignKeyToHostDialog(item.Key, m.hosts)
+					m.activeDialog = DialogAssignKey
+					return m, nil
+				}
+
+			case "v", "p", "enter":
+				// Open View Public Key dialog
+				if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+					m.viewKeyDialog = NewViewKeyDialog(item.Key)
+					m.activeDialog = DialogViewKey
+					return m, nil
+				}
+
+			case "l":
+				// Load key into ssh-agent
+				if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+					return m, func() tea.Msg {
+						return LoadKeyToAgentMsg{Path: item.Key.Path}
+					}
+				}
+
+			case "x", "d":
+				// Open Confirm Delete Key dialog
+				if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+					m.confirmDialog = NewConfirmDeleteDialog("Delete SSH Key", item.Key.Path, true)
+					m.activeDialog = DialogConfirmDelete
+					return m, nil
+				}
+			}
+		}
+	}
+
+	// 3. Delegate to underlying active list
+	if m.activeTab == TabHosts {
+		var cmd tea.Cmd
+		m.hostList, cmd = m.hostList.Update(msg)
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	} else {
+		var cmd tea.Cmd
+		m.keyList, cmd = m.keyList.Update(msg)
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
+	switch m.activeDialog {
+	case DialogHostForm:
+		done, entry, cmd := m.hostDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if entry != nil {
+				orig := m.hostDialog.OriginalAlias
+				return m, func() tea.Msg {
+					return SaveHostMsg{Host: *entry, OriginalAlias: orig}
+				}
+			}
+		}
+		return m, cmd
+
+	case DialogKeyGen:
+		done, opts, cmd := m.keyGenDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if opts != nil {
+				return m, func() tea.Msg {
+					return GenerateKeyMsg{Options: *opts}
+				}
+			}
+		}
+		return m, cmd
+
+	case DialogViewKey:
+		closed := m.viewKeyDialog.Update(msg)
+		if closed {
+			m.activeDialog = DialogNone
+		}
+		return m, nil
+
+	case DialogImportYubiKey:
+		done, opts, cmd := m.yubiKeyDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if opts != nil {
+				return m, func() tea.Msg {
+					return ImportYubiKeyMsg{Options: *opts}
+				}
+			}
+			return m, nil
+		}
+		return m, cmd
+
+	case DialogConfirmDelete:
+		done, confirmed := m.confirmDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if confirmed {
+				if m.confirmDialog.IsKey {
+					path := m.confirmDialog.ItemName
+					return m, func() tea.Msg {
+						return DeleteKeyMsg{Path: path}
+					}
+				}
+				alias := m.confirmDialog.ItemName
+				return m, func() tea.Msg {
+					return DeleteHostMsg{Alias: alias}
+				}
+			}
+		}
+		return m, nil
+
+	case DialogPickIdentity:
+		done, selectedPath, cancelled := m.pickIdentityDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if !cancelled {
+				alias := m.pickIdentityDialog.HostAlias
+				return m, func() tea.Msg {
+					return AssignIdentityMsg{Alias: alias, IdentityPath: selectedPath}
+				}
+			}
+		}
+		return m, nil
+
+	case DialogAssignKey:
+		done, selectedHost, cancelled := m.assignKeyDialog.Update(msg)
+		if done {
+			m.activeDialog = DialogNone
+			if !cancelled && selectedHost != "" {
+				path := m.assignKeyDialog.KeyPath
+				return m, func() tea.Msg {
+					return AssignIdentityMsg{Alias: selectedHost, IdentityPath: path}
+				}
+			}
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+// ReloadCmd returns a tea.Cmd that re-reads the SSH configuration from disk.
+func (m Model) ReloadCmd() tea.Cmd {
+	path := m.configPath
+	return func() tea.Msg {
+		cfg, err := sshconfig.LoadConfig(path)
+		if err != nil {
+			return ErrorMsg{Err: err}
+		}
+
+		hosts, err := sshconfig.ListHosts(cfg)
+		if err != nil {
+			return ErrorMsg{Err: err}
+		}
+
+		warnings, _ := sshconfig.LintFile(path)
+
+		return HostsLoadedMsg{
+			Hosts:    hosts,
+			Warnings: warnings,
+		}
+	}
+}
+
+// ReloadKeysCmd returns a tea.Cmd that scans the key directory for SSH keys.
+func (m Model) ReloadKeysCmd() tea.Cmd {
+	dir := m.keyDir
+	return func() tea.Msg {
+		keys, err := sshkey.ListKeys(dir)
+		if err != nil {
+			return ErrorMsg{Err: err}
+		}
+		return KeysLoadedMsg{Keys: keys}
+	}
+}
+
+// View renders the Host and Key Management component.
+func (m Model) View() string {
+	var view strings.Builder
+
+	// 1. Warnings banner if present
+	if len(m.warnings) > 0 {
+		warnText := fmt.Sprintf("⚠️  %d Apple SSH compatibility warning(s) detected (e.g. %s)", len(m.warnings), m.warnings[0].Directive)
+		view.WriteString(warningBannerStyle.Width(m.width).MaxWidth(m.width).Render(warnText))
+		view.WriteString("\n")
+	}
+
+	// 2. Render Modal Dialog if active
+	if m.activeDialog != DialogNone {
+		var dlgContent string
+		switch m.activeDialog {
+		case DialogHostForm:
+			dlgContent = m.hostDialog.View()
+		case DialogKeyGen:
+			dlgContent = m.keyGenDialog.View()
+		case DialogViewKey:
+			dlgContent = m.viewKeyDialog.View()
+		case DialogConfirmDelete:
+			dlgContent = m.confirmDialog.View()
+		case DialogImportYubiKey:
+			dlgContent = m.yubiKeyDialog.View()
+		case DialogPickIdentity:
+			dlgContent = m.pickIdentityDialog.View()
+		case DialogAssignKey:
+			dlgContent = m.assignKeyDialog.View()
+		}
+		if m.width > 0 && m.height > 0 {
+			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, dlgContent)
+		}
+		view.WriteString(dlgContent)
+		return view.String()
+	}
+
+	// 3. Render Active Tab Content
+	if m.activeTab == TabHosts {
+		view.WriteString(m.hostList.View())
+	} else {
+		view.WriteString(m.keyList.View())
+	}
+
+	return view.String()
+}
+
+func (m Model) renderTabBar() string {
+	hostsCount := len(m.hosts)
+	keysCount := len(m.keys)
+
+	hostsLabel := fmt.Sprintf("  1: Hosts (%d)  ", hostsCount)
+	keysLabel := fmt.Sprintf("  2: Keys & Identities (%d)  ", keysCount)
+
+	var hostsTab, keysTab string
+	if m.activeTab == TabHosts {
+		hostsTab = theme.ActiveActionButtonStyle.Render(hostsLabel)
+		keysTab = theme.ActionButtonStyle.Render(keysLabel)
+	} else {
+		hostsTab = theme.ActionButtonStyle.Render(hostsLabel)
+		keysTab = theme.ActiveActionButtonStyle.Render(keysLabel)
+	}
+
+	return lipgloss.JoinHorizontal(lipgloss.Center, hostsTab, keysTab)
+}
+
+// SelectedHost returns the currently highlighted HostEntry or nil if none.
+func (m Model) SelectedHost() *sshconfig.HostEntry {
+	if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+		h := item.Host
+		return &h
+	}
+	return nil
+}
+
+// SelectedKey returns the currently highlighted SSHKey or nil if none.
+func (m Model) SelectedKey() *sshkey.SSHKey {
+	if item, ok := m.keyList.SelectedItem().(KeyItem); ok {
+		k := item.Key
+		return &k
+	}
+	return nil
+}
+
+// SetHostState updates the runtime connection state of a host by alias.
+func (m *Model) SetHostState(alias string, state sshconfig.ConnectionState) {
+	for i := range m.hosts {
+		if strings.EqualFold(m.hosts[i].Alias, alias) {
+			m.hosts[i].ConnectionState = state
+		}
+	}
+
+	items := m.hostList.Items()
+	for i, it := range items {
+		if hItem, ok := it.(HostItem); ok {
+			if strings.EqualFold(hItem.Host.Alias, alias) {
+				hItem.Host.ConnectionState = state
+				m.hostList.SetItem(i, hItem)
+			}
+		}
+	}
+}
+
+// SetHosts replaces all host entries in the model and updates the list.
+func (m *Model) SetHosts(hosts []sshconfig.HostEntry) {
+	m.hosts = hosts
+	items := make([]list.Item, len(hosts))
+	for i, h := range hosts {
+		items[i] = HostItem{Host: h}
+	}
+	m.hostList.SetItems(items)
+}
+
+// SetKeys replaces all SSH key entries in the model and updates the list.
+func (m *Model) SetKeys(keys []sshkey.SSHKey) {
+	m.keys = keys
+	items := make([]list.Item, len(keys))
+	for i, k := range keys {
+		items[i] = KeyItem{Key: k}
+	}
+	m.keyList.SetItems(items)
+}
+
+// SetSize updates the dimensions of the host and key lists.
+func (m *Model) SetSize(width, height int) {
+	m.width = width
+	m.height = height
+	listH := height
+	if len(m.warnings) > 0 {
+		listH -= 1
+	}
+	if listH < 4 {
+		listH = 4
+	}
+	m.hostList.SetSize(width, listH)
+	m.keyList.SetSize(width, listH)
+}
+
+// SetWarnings updates validation/lint warnings.
+func (m *Model) SetWarnings(warnings []sshconfig.ValidationWarning) {
+	m.warnings = warnings
+	m.SetSize(m.width, m.height)
+}
+
+// Hosts returns all configured host entries.
+func (m Model) Hosts() []sshconfig.HostEntry {
+	return m.hosts
+}
+
+// Keys returns all discovered SSH keys.
+func (m Model) Keys() []sshkey.SSHKey {
+	return m.keys
+}
+
+// Warnings returns all current validation warnings.
+func (m Model) Warnings() []sshconfig.ValidationWarning {
+	return m.warnings
+}

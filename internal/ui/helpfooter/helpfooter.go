@@ -1,0 +1,353 @@
+package helpfooter
+
+import (
+	"strings"
+
+	"github.com/charmbracelet/bubbles/help"
+	"github.com/charmbracelet/bubbles/key"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"stui/internal/ui/theme"
+)
+
+// ScreenState represents which screen is currently visible.
+type ScreenState int
+
+const (
+	ScreenHostList ScreenState = iota
+	ScreenKeyList
+	ScreenConnecting
+	ScreenSessionHub
+	ScreenSFTP
+	ScreenShell
+)
+
+// KeyMap defines the keybindings for different screen states.
+type KeyMap struct {
+	// Global
+	Quit key.Binding
+	Help key.Binding
+
+	// HostList & Key Management
+	Up           key.Binding
+	Down         key.Binding
+	Filter       key.Binding
+	Connect      key.Binding
+	SwitchTab    key.Binding
+	AddHost      key.Binding
+	EditHost     key.Binding
+	PickIdentity key.Binding
+	DeleteHost   key.Binding
+	GenKey       key.Binding
+	CopyKey      key.Binding
+	ImportKey    key.Binding
+	ViewKey      key.Binding
+	AgentAdd     key.Binding
+	DeleteKey    key.Binding
+	ReloadConf   key.Binding
+
+	// Connecting
+	CancelConnect key.Binding
+	ScrollLogs    key.Binding
+
+	// SessionHub
+	OpenShell  key.Binding
+	LaunchSFTP key.Binding
+	Disconnect key.Binding
+	BackToList key.Binding
+	NextAction key.Binding
+	SelectBtn  key.Binding
+
+	// Shell (embedded terminal)
+	Detach key.Binding
+
+	// SFTP
+	SwitchPane key.Binding
+	SFTPUpload key.Binding
+	SFTPDown   key.Binding
+	SFTPNewDir key.Binding
+	SFTPRename key.Binding
+	SFTPDelete key.Binding
+	SFTPChmod  key.Binding
+	SFTPClose  key.Binding
+}
+
+// DefaultKeyMap returns the standard key bindings.
+func DefaultKeyMap() KeyMap {
+	return KeyMap{
+		Quit:         key.NewBinding(key.WithKeys("ctrl+c", "q"), key.WithHelp("q", "quit")),
+		Help:         key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "toggle help")),
+		Up:           key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
+		Down:         key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+		Filter:       key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "filter")),
+		Connect:      key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "connect")),
+		SwitchTab:    key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
+		AddHost:      key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add host")),
+		EditHost:     key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
+		PickIdentity: key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "identity")),
+		DeleteHost:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
+		GenKey:       key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "gen key")),
+		CopyKey:      key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy pubkey")),
+		ImportKey:    key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "import yubikey")),
+		ViewKey:      key.NewBinding(key.WithKeys("v", "enter"), key.WithHelp("v", "view key")),
+		AgentAdd:     key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "load agent")),
+		DeleteKey:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete key")),
+		ReloadConf:   key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
+
+		CancelConnect: key.NewBinding(key.WithKeys("esc", "q", "ctrl+c"), key.WithHelp("ctrl+c", "interrupt")),
+		ScrollLogs:    key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "scroll")),
+
+		OpenShell:  key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "shell")),
+		LaunchSFTP: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "sftp")),
+		Disconnect: key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect")),
+		BackToList: key.NewBinding(key.WithKeys("b", "esc", "q"), key.WithHelp("b/q/esc", "hosts")),
+		NextAction: key.NewBinding(key.WithKeys("tab", "left", "right"), key.WithHelp("tab/←/→", "navigate")),
+		SelectBtn:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")),
+
+		Detach: key.NewBinding(key.WithKeys("f12"), key.WithHelp("f12", "detach shell")),
+
+		SwitchPane: key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch pane")),
+		SFTPUpload: key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "upload")),
+		SFTPDown:   key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download")),
+		SFTPNewDir: key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "mkdir")),
+		SFTPRename: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "rename")),
+		SFTPDelete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
+		SFTPChmod:  key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "chmod")),
+		SFTPClose:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
+	}
+}
+
+// Model coordinates the dynamic footer keybindings help display.
+type Model struct {
+	help        help.Model
+	keys        KeyMap
+	activeState ScreenState
+	width       int
+	showAll     bool
+}
+
+// New creates a new HelpFooter model.
+func New(width int) Model {
+	h := help.New()
+	h.Styles.ShortKey = theme.HelpKeyStyle
+	h.Styles.ShortDesc = theme.HelpDescStyle
+	h.Styles.ShortSeparator = theme.HelpSepStyle
+	h.Styles.FullKey = theme.HelpKeyStyle
+	h.Styles.FullDesc = theme.HelpDescStyle
+	h.Styles.FullSeparator = theme.HelpSepStyle
+
+	if width <= 0 {
+		width = 80
+	}
+	h.Width = width
+
+	return Model{
+		help:        h,
+		keys:        DefaultKeyMap(),
+		activeState: ScreenHostList,
+		width:       width,
+		showAll:     false,
+	}
+}
+
+// SetState updates active screen state.
+func (m *Model) SetState(s ScreenState) {
+	m.activeState = s
+}
+
+// SetWidth updates width.
+func (m *Model) SetWidth(w int) {
+	m.width = w
+	helpW := w - 2
+	if helpW < 10 {
+		helpW = 10
+	}
+	m.help.Width = helpW
+}
+
+// ToggleShowAll toggles expanded help mode.
+func (m *Model) ToggleShowAll() {
+	m.showAll = !m.showAll
+	m.help.ShowAll = m.showAll
+}
+
+// Update handles messages.
+func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.SetWidth(msg.Width)
+	}
+	return m, nil
+}
+
+// ShortHelp returns keybindings for current screen state in short mode.
+func (m Model) ShortHelp() []key.Binding {
+	switch m.activeState {
+	case ScreenHostList:
+		return []key.Binding{m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
+	case ScreenKeyList:
+		return []key.Binding{m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
+	case ScreenConnecting:
+		return []key.Binding{m.keys.CancelConnect}
+	case ScreenSessionHub:
+		return []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help}
+	case ScreenSFTP:
+		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
+	case ScreenShell:
+		// No Help binding: while the shell is focused every key except F12
+		// is forwarded to the PTY, so "h" never reaches the help toggle.
+		return []key.Binding{m.keys.Detach}
+	default:
+		return []key.Binding{m.keys.Help, m.keys.Quit}
+	}
+}
+
+func (m Model) renderShortHelpLines() []string {
+	bindings := m.ShortHelp()
+	availWidth := m.width - 2
+	if availWidth < 10 {
+		availWidth = 10
+	}
+
+	sep := theme.HelpSepStyle.Render(" • ")
+	sepWidth := lipgloss.Width(sep)
+
+	var lines []string
+	var currentLineParts []string
+	currentLineWidth := 0
+	maxLines := 4 // Max 3 lines taller than original 1-line footer
+
+	for _, b := range bindings {
+		if !b.Enabled() || b.Help().Key == "" {
+			continue
+		}
+		item := theme.HelpKeyStyle.Render(b.Help().Key) + " " + theme.HelpDescStyle.Render(b.Help().Desc)
+		itemWidth := lipgloss.Width(item)
+
+		if len(currentLineParts) == 0 {
+			currentLineParts = append(currentLineParts, item)
+			currentLineWidth = itemWidth
+		} else {
+			if currentLineWidth+sepWidth+itemWidth <= availWidth {
+				currentLineParts = append(currentLineParts, item)
+				currentLineWidth += sepWidth + itemWidth
+			} else {
+				lines = append(lines, strings.Join(currentLineParts, sep))
+				if len(lines) >= maxLines {
+					currentLineParts = nil
+					break
+				}
+				currentLineParts = []string{item}
+				currentLineWidth = itemWidth
+			}
+		}
+	}
+
+	if len(currentLineParts) > 0 && len(lines) < maxLines {
+		lines = append(lines, strings.Join(currentLineParts, sep))
+	}
+
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+
+	return lines
+}
+
+// Height returns the number of lines occupied by the footer.
+func (m Model) Height() int {
+	if m.showAll {
+		adapter := customKeyMapAdapter{
+			short: m.ShortHelp(),
+			full:  m.FullHelp(),
+		}
+		helpStr := strings.TrimSpace(m.help.View(adapter))
+		if helpStr == "" {
+			return 1
+		}
+		return strings.Count(helpStr, "\n") + 1
+	}
+	lines := m.renderShortHelpLines()
+	if len(lines) == 0 {
+		return 1
+	}
+	return len(lines)
+}
+
+// FullHelp returns keybindings for current screen state in expanded mode.
+func (m Model) FullHelp() [][]key.Binding {
+	switch m.activeState {
+	case ScreenHostList:
+		return [][]key.Binding{
+			{m.keys.Up, m.keys.Down, m.keys.Connect, m.keys.SwitchTab},
+			{m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost},
+			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
+		}
+	case ScreenKeyList:
+		return [][]key.Binding{
+			{m.keys.Up, m.keys.Down, m.keys.SwitchTab},
+			{m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey},
+			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
+		}
+	case ScreenConnecting:
+		return [][]key.Binding{
+			{m.keys.CancelConnect},
+		}
+	case ScreenSessionHub:
+		return [][]key.Binding{
+			{m.keys.OpenShell, m.keys.LaunchSFTP, m.keys.Disconnect},
+			{m.keys.BackToList, m.keys.NextAction, m.keys.SelectBtn, m.keys.Help},
+		}
+	case ScreenSFTP:
+		return [][]key.Binding{
+			{m.keys.SwitchPane, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir},
+			{m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose},
+		}
+	case ScreenShell:
+		return [][]key.Binding{
+			{m.keys.Detach},
+		}
+	default:
+		return [][]key.Binding{{m.keys.Quit}}
+	}
+}
+
+type customKeyMapAdapter struct {
+	short []key.Binding
+	full  [][]key.Binding
+}
+
+func (a customKeyMapAdapter) ShortHelp() []key.Binding {
+	return a.short
+}
+
+func (a customKeyMapAdapter) FullHelp() [][]key.Binding {
+	return a.full
+}
+
+// View renders the help line(s).
+func (m Model) View() string {
+	if m.showAll {
+		adapter := customKeyMapAdapter{
+			short: m.ShortHelp(),
+			full:  m.FullHelp(),
+		}
+
+		helpStr := m.help.View(adapter)
+		return lipgloss.NewStyle().
+			Width(m.width).
+			MaxWidth(m.width).
+			Background(theme.ColorDarkBg).
+			Padding(0, 1).
+			Render(strings.TrimSpace(helpStr))
+	}
+
+	lines := m.renderShortHelpLines()
+	return lipgloss.NewStyle().
+		Width(m.width).
+		MaxWidth(m.width).
+		Background(theme.ColorDarkBg).
+		Padding(0, 1).
+		Render(strings.Join(lines, "\n"))
+}

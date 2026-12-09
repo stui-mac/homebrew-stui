@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="VcsDirectoryMappings">
+    <mapping directory="$PROJECT_DIR$" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/src/libcbor" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/src/libfido2" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/src/openssh" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/src/openssl" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/src/zlib" vcs="Git" />
+  </component>
+</project>

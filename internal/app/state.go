@@ -1,0 +1,113 @@
+package app
+
+import (
+	"time"
+
+	"stui/internal/sftp/client"
+	"stui/internal/ssh/master"
+	"stui/internal/sshconfig"
+	"stui/internal/ui/sessionhub"
+	"stui/internal/ui/sftpview"
+	"stui/internal/ui/shellrunner"
+)
+
+// Screen represents the active primary screen in the application.
+type Screen int
+
+const (
+	ScreenHostList Screen = iota
+	ScreenConnecting
+	ScreenSessionHub
+	ScreenSFTP
+)
+
+// AppConfig configures the stui application.
+type AppConfig struct {
+	ConfigPath string
+	BundlePath string
+	Version    string
+	Debug      bool
+	TargetHost string
+}
+
+// ServerSession holds all session, model, and client states for a connected host.
+type ServerSession struct {
+	Host          sshconfig.HostEntry
+	MasterSession *master.MasterSession
+	SessionHub    sessionhub.Model
+	SFTPClient    *client.Client
+	SFTPView      sftpview.Model
+	Shell         *shellrunner.EmbeddedShell
+	HasSFTP       bool
+	LastScreen    Screen
+}
+
+// ScreenTabType specifies the type of screen or action represented by a tab.
+type ScreenTabType int
+
+const (
+	TabTypeHosts ScreenTabType = iota
+	TabTypeKeys
+	TabTypeSSHSession
+	TabTypeSSHShell
+	TabTypeSFTP
+)
+
+// ScreenTab represents an individual navigable tab across servers and screens.
+type ScreenTab struct {
+	Index    int
+	Type     ScreenTabType
+	Host     string
+	Screen   Screen
+	Title    string
+	IsActive bool
+}
+
+// NextScreenMsg switches to the next screen/server tab.
+type NextScreenMsg struct{}
+
+// PrevScreenMsg switches to the previous screen/server tab.
+type PrevScreenMsg struct{}
+
+// SwitchToTabMsg switches directly to a specific tab by index.
+type SwitchToTabMsg struct {
+	Index int
+}
+
+// SwitchToHostScreenMsg switches directly to a specific host and screen.
+type SwitchToHostScreenMsg struct {
+	Host   string
+	Screen Screen
+}
+
+// SetToastMsg displays a transient notification or error banner.
+type SetToastMsg struct {
+	Message string
+	IsError bool
+	Timeout time.Duration
+}
+
+// ClearToastMsg clears the currently active toast banner.
+type ClearToastMsg struct{}
+
+// MasterStateMsg wraps an asynchronous state change from a MasterSession.
+type MasterStateMsg struct {
+	Update master.StateUpdate
+}
+
+// SFTPClientReadyMsg signals that the SFTP client pipeline was established.
+type SFTPClientReadyMsg struct {
+	Client *client.Client
+	Host   string
+}
+
+// SFTPClientErrorMsg signals that an SFTP client connection failed to open.
+type SFTPClientErrorMsg struct {
+	Host string
+	Err  error
+}
+
+// ImportYubiKeyFinishedMsg signals that the interactive YubiKey ssh-keygen shell process exited.
+type ImportYubiKeyFinishedMsg struct {
+	Err error
+}

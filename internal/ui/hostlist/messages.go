@@ -1,0 +1,85 @@
+package hostlist
+
+import (
+	"stui/internal/sshconfig"
+	"stui/internal/sshkey"
+)
+
+// ConnectMsg is dispatched when a user selects a host and presses Enter to initiate a master connection.
+type ConnectMsg struct {
+	Host sshconfig.HostEntry
+}
+
+// ReloadMsg is dispatched when a user presses 'r' to reload SSH configuration and keys from disk.
+type ReloadMsg struct{}
+
+// HostsLoadedMsg is dispatched when SSH hosts and warnings have been successfully loaded.
+type HostsLoadedMsg struct {
+	Hosts    []sshconfig.HostEntry
+	Warnings []sshconfig.ValidationWarning
+}
+
+// KeysLoadedMsg is dispatched when SSH keys and identities have been loaded.
+type KeysLoadedMsg struct {
+	Keys []sshkey.SSHKey
+}
+
+// SaveHostMsg is dispatched when a user submits the HostFormDialog to create or edit a host.
+type SaveHostMsg struct {
+	Host          sshconfig.HostEntry
+	OriginalAlias string
+}
+
+// AssignIdentityMsg is dispatched when a user assigns an identity file / key to an SSH host.
+type AssignIdentityMsg struct {
+	Alias        string
+	IdentityPath string
+}
+
+// DeleteHostMsg is dispatched when a user confirms deleting a host.
+type DeleteHostMsg struct {
+	Alias string
+}
+
+// GenerateKeyMsg is dispatched when a user submits the KeyGenDialog to generate a new key.
+type GenerateKeyMsg struct {
+	Options sshkey.KeyGenOptions
+}
+
+// ImportYubiKeyMsg is dispatched when a user submits the ImportYubiKeyDialog to import keys from a YubiKey.
+type ImportYubiKeyMsg struct {
+	Options sshkey.ImportYubiKeyOptions
+}
+
+// DeleteKeyMsg is dispatched when a user confirms deleting an SSH key.
+type DeleteKeyMsg struct {
+	Path string
+}
+
+// CopyPublicKeyMsg is dispatched when a user requests copying a public key to clipboard.
+type CopyPublicKeyMsg struct {
+	Key sshkey.SSHKey
+}
+
+// LoadKeyToAgentMsg is dispatched when a user requests adding a key to ssh-agent.
+type LoadKeyToAgentMsg struct {
+	Path string
+}
+
+// SetHostStateMsg updates the ConnectionState of a specific host alias in the UI.
+type SetHostStateMsg struct {
+	Alias string
+	State sshconfig.ConnectionState
+}
+
+// ErrorMsg indicates a failure during host operations or config reload.
+type ErrorMsg struct {
+	Err error
+}
+
+func (e ErrorMsg) Error() string {
+	if e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}

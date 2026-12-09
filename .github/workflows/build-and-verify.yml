@@ -1,0 +1,45 @@
+name: Build & Verify OpenSSH Toolchain
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 4 * * 1' # Weekly Monday run at 04:00 UTC
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Install build tools (CMake & pkg-config)
+        run: |
+          brew install cmake pkg-config
+
+      - name: Build isolated OpenSSH bundle
+        run: |
+          sh build-stui.sh
+
+      - name: Verify static linkage and bundle integrity
+        run: |
+          . ./stui-env.sh
+          stui_verify
+
+      - name: Run Go test suite
+        run: |
+          go test -v ./...

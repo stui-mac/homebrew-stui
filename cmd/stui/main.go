@@ -1,0 +1,120 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"stui/internal/app"
+	"stui/internal/sshconfig"
+)
+
+var Version = "v0.1.0"
+
+const bundlePath = "./build/openssh/"
+
+func main() {
+	// 1. Parse command-line flags
+	var (
+		showVersion bool
+		debugLog    bool
+	)
+
+	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
+	flag.BoolVar(&showVersion, "v", false, "Print version information and exit (shorthand)")
+	flag.BoolVar(&debugLog, "debug", false, "Enable debug logging to stui-debug.log")
+	flag.BoolVar(&debugLog, "d", false, "Enable debug logging (shorthand)")
+
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [host]\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "stui - A Custom Terminal SSH/SFTP Client in Go\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
+
+	flag.Parse()
+
+	// Never write Go log output to stderr while the TUI owns the terminal:
+	// stray lines scroll the rendered frame and corrupt the UI. Only emit
+	// logs to a file in debug mode; discard otherwise.
+	if !debugLog {
+		log.SetOutput(io.Discard)
+	}
+
+	configPath := sshconfig.DefaultConfigPath()
+
+	// Setup debug logging if requested
+	if debugLog {
+		f, err := tea.LogToFile("stui-debug.log", "stui")
+		if err == nil {
+			defer f.Close()
+			log.Printf("stui started (version=%s, configPath=%q, bundlePath=%q)", Version, configPath, bundlePath)
+		} else {
+			fmt.Fprintf(os.Stderr, "Warning: failed to initialize debug log: %v\n", err)
+		}
+	}
+
+	if showVersion {
+		fmt.Printf("stui %s\n", Version)
+		return
+	}
+
+	// Optional positional argument for target host
+	var targetHost string
+	if flag.NArg() > 0 {
+		targetHost = flag.Arg(0)
+	}
+
+	if debugLog && targetHost != "" {
+		log.Printf("targetHost argument: %q", targetHost)
+	}
+
+	// 3. Initialize application model
+	cfg := app.AppConfig{
+		ConfigPath: configPath,
+		BundlePath: bundlePath,
+		Version:    Version,
+		Debug:      debugLog,
+		TargetHost: targetHost,
+	}
+
+	appModel, err := app.New(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing stui: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Ensure cleanup is executed on unhandled exit / panic / normal completion
+	defer func() {
+		_ = appModel.Shutdown()
+	}()
+
+	// 4. Trap OS signals for graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		sig := <-sigChan
+		log.Printf("Received termination signal %v, shutting down...", sig)
+		_ = appModel.Shutdown()
+		os.Exit(0)
+	}()
+
+	// 5. Run Bubble Tea Program
+	p := tea.NewProgram(
+		appModel,
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
+
+	if _, err := p.Run(); err != nil {
+		log.Printf("Error running stui: %v", err)
+		fmt.Fprintf(os.Stderr, "Error running stui: %v\n", err)
+		os.Exit(1)
+	}
+	log.Printf("stui exited cleanly")
+}

@@ -1,0 +1,159 @@
+package sshconfig
+
+import (
+	"fmt"
+	"strings"
+)
+
+// ConnectionState represents the lifecycle status of an SSH connection.
+type ConnectionState int
+
+const (
+	// StateDisconnected indicates no active master connection.
+	StateDisconnected ConnectionState = iota
+	// StateConnecting indicates connection and authentication in progress.
+	StateConnecting
+	// StateConnected indicates an active master connection ready for Shell/SFTP.
+	StateConnected
+	// StateLost indicates the master connection was unexpectedly terminated.
+	StateLost
+)
+
+// String returns the human-readable name of the connection state.
+func (s ConnectionState) String() string {
+	switch s {
+	case StateDisconnected:
+		return "Disconnected"
+	case StateConnecting:
+		return "Connecting"
+	case StateConnected:
+		return "Connected"
+	case StateLost:
+		return "Lost"
+	default:
+		return "Unknown"
+	}
+}
+
+// Badge returns the visual status badge with icon.
+func (s ConnectionState) Badge() string {
+	switch s {
+	case StateDisconnected:
+		return "[ ] Disconnected"
+	case StateConnecting:
+		return "[⟳] Connecting"
+	case StateConnected:
+		return "[✓] Connected"
+	case StateLost:
+		return "[!] Lost"
+	default:
+		return "[?] Unknown"
+	}
+}
+
+// Icon returns the short status symbol.
+func (s ConnectionState) Icon() string {
+	switch s {
+	case StateDisconnected:
+		return " "
+	case StateConnecting:
+		return "⟳"
+	case StateConnected:
+		return "✓"
+	case StateLost:
+		return "!"
+	default:
+		return "?"
+	}
+}
+
+// HostEntry represents a resolved SSH host entry parsed from ~/.ssh/config.
+type HostEntry struct {
+	// Alias is the matched Host pattern or alias name.
+	Alias string `json:"alias"`
+
+	// HostName is the real target hostname or IP address (defaults to Alias).
+	HostName string `json:"hostname"`
+
+	// User is the configured username or current system $USER.
+	User string `json:"user"`
+
+	// Port is the target SSH port (defaults to 22).
+	Port int `json:"port"`
+
+	// IdentityFiles is the list of configured key paths.
+	IdentityFiles []string `json:"identity_files,omitempty"`
+
+	// ProxyJump is the configured jump host string.
+	ProxyJump string `json:"proxy_jump,omitempty"`
+
+	// RawConfig stores all resolved or raw configuration options for this host.
+	RawConfig map[string][]string `json:"raw_config,omitempty"`
+
+	// ConnectionState tracks the runtime master connection status.
+	ConnectionState ConnectionState `json:"connection_state"`
+}
+
+// Target returns the user@hostname:port connection string.
+func (h HostEntry) Target() string {
+	user := h.User
+	if user == "" {
+		user = "root"
+	}
+	host := h.HostName
+	if host == "" {
+		host = h.Alias
+	}
+	if h.Port > 0 && h.Port != 22 {
+		return fmt.Sprintf("%s@%s:%d", user, host, h.Port)
+	}
+	return fmt.Sprintf("%s@%s", user, host)
+}
+
+// Get returns the first configured value for the given case-insensitive SSH config key.
+func (h HostEntry) Get(key string) string {
+	if h.RawConfig == nil {
+		return ""
+	}
+	for k, v := range h.RawConfig {
+		if strings.EqualFold(k, key) && len(v) > 0 {
+			return v[0]
+		}
+	}
+	return ""
+}
+
+// GetAll returns all configured values for the given case-insensitive SSH config key.
+func (h HostEntry) GetAll(key string) []string {
+	if h.RawConfig == nil {
+		return nil
+	}
+	for k, v := range h.RawConfig {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return nil
+}
+
+// ValidationWarning represents a compatibility or lint warning detected in an SSH config.
+type ValidationWarning struct {
+	File      string `json:"file,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Directive string `json:"directive"`
+	Message   string `json:"message"`
+	Advice    string `json:"advice"`
+}
+
+// String returns formatted warning details.
+func (w ValidationWarning) String() string {
+	loc := ""
+	if w.File != "" {
+		loc = w.File
+		if w.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", w.File, w.Line)
+		}
+		loc += ": "
+	}
+	return fmt.Sprintf("%s%s - %s (Advice: %s)", loc, w.Directive, w.Message, w.Advice)
+}

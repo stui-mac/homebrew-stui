@@ -1,0 +1,187 @@
+name: Release & Distribute to Homebrew
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0 or v0.1.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Publish as draft release'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Publish as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      draft: ${{ steps.meta.outputs.draft }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Compute version and tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ inputs.version }}"
+            VER="${RAW_VER#v}"
+            TAG="v${VER}"
+            DRAFT="${{ inputs.draft }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
+            DRAFT="false"
+            PRERELEASE="false"
+          fi
+          echo "version=${VER}" >> $GITHUB_OUTPUT
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "draft=${DRAFT}" >> $GITHUB_OUTPUT
+          echo "prerelease=${PRERELEASE}" >> $GITHUB_OUTPUT
+          echo "Release: tag=${TAG}, version=${VER}, draft=${DRAFT}, prerelease=${PRERELEASE}"
+
+  build-release:
+    name: Build Release on ${{ matrix.os }} (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+            goarch: arm64
+            brewarch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Install build tools (CMake & pkg-config)
+        run: |
+          brew install cmake pkg-config
+
+      - name: Build and package release
+        run: |
+          chmod +x scripts/package-release.sh scripts/sign-and-notarize.sh
+          ./scripts/package-release.sh "${{ needs.prepare.outputs.version }}" "-"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stui-${{ needs.prepare.outputs.tag }}-darwin-${{ matrix.brewarch }}
+          path: |
+            dist/stui-v${{ needs.prepare.outputs.version }}-darwin-${{ matrix.brewarch }}.tar.gz
+            dist/stui-v${{ needs.prepare.outputs.version }}-darwin-${{ matrix.brewarch }}.tar.gz.sha256
+
+  publish-github-release:
+    name: Create GitHub Release
+    needs: [prepare, build-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      arm64_sha: ${{ steps.checksums.outputs.arm64_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect release files & compute Homebrew checksums
+        id: checksums
+        run: |
+          mkdir -p release-dist
+          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" \) -exec cp {} release-dist/ \;
+          ls -la release-dist/
+
+          ARM64_FILE=$(find release-dist -name "*darwin-arm64.tar.gz" | head -1)
+          ARM64_SHA=$(sha256sum "$ARM64_FILE" | awk '{print $1}')
+
+          echo "arm64_sha=${ARM64_SHA}" >> $GITHUB_OUTPUT
+
+      - name: Generate Homebrew Formula Snippet
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VER="${{ needs.prepare.outputs.version }}"
+          ARM64_SHA="${{ steps.checksums.outputs.arm64_sha }}"
+
+          echo "### Homebrew Formula Configuration for \`${TAG}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```ruby' >> $GITHUB_STEP_SUMMARY
+          echo "  on_macos do" >> $GITHUB_STEP_SUMMARY
+          echo "    on_arm do" >> $GITHUB_STEP_SUMMARY
+          echo "      url \"https://github.com/${{ github.repository }}/releases/download/${TAG}/stui-${TAG}-darwin-arm64.tar.gz\"" >> $GITHUB_STEP_SUMMARY
+          echo "      sha256 \"${ARM64_SHA}\"" >> $GITHUB_STEP_SUMMARY
+          echo "    end" >> $GITHUB_STEP_SUMMARY
+          echo "  end" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: stui ${{ needs.prepare.outputs.tag }}
+          files: release-dist/*
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+
+  update-homebrew-formula:
+    name: Update Homebrew Formula
+    needs: [prepare, publish-github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Patch Formula/stui.rb
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARM64_SHA: ${{ needs.publish-github-release.outputs.arm64_sha }}
+        run: |
+          set -eu
+          FORMULA="Formula/stui.rb"
+
+          sed -i "s|^  version \".*\"|  version \"${VERSION}\"|" "$FORMULA"
+          sed -i "s|/releases/download/[^/]*/|/releases/download/${TAG}/|g" "$FORMULA"
+          sed -i "s|stui-v[^-]*-darwin-arm64.tar.gz|stui-v${VERSION}-darwin-arm64.tar.gz|g" "$FORMULA"
+          sed -i "/darwin-arm64/{n;s|sha256 \".*\"|sha256 \"${ARM64_SHA}\"|}" "$FORMULA"
+
+          cat "$FORMULA"
+
+      - name: Commit and push formula update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/stui.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date"
+          else
+            git commit -m "stui ${{ needs.prepare.outputs.tag }}"
+            git push
+          fi
