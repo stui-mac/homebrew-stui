@@ -7,7 +7,7 @@ class Stui < Formula
   on_macos do
     on_arm do
       url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.1.0/stui-v0.1.0-darwin-arm64.tar.gz"
-      sha256 "7fc1c5d7e5e497941ab31c5b79e98dbf9175049ff265ab17314d6fa53ed1b4f9"
+      sha256 "97c32671d89df5b8dfb1f87fa10ec032d74f7da815b9a3d590fbb034a052c65f"
     end
   end
 
