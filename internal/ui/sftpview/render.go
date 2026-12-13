@@ -35,7 +35,10 @@ func (m Model) View() string {
 	dualPanes := lipgloss.JoinHorizontal(lipgloss.Top, leftPaneView, " ", rightPaneView)
 	footerView := m.renderFooter()
 
-	baseView := lipgloss.JoinVertical(lipgloss.Left, dualPanes, footerView)
+	baseView := dualPanes
+	if footerView != "" {
+		baseView = lipgloss.JoinVertical(lipgloss.Left, dualPanes, footerView)
+	}
 
 	if m.modal != ModalNone {
 		return m.renderModalOverlay(baseView)
@@ -191,16 +194,10 @@ func (m Model) renderFooter() string {
 		)
 	}
 
-	// Keymap cheatsheet - responsive to width
-	var shortcuts string
-	if m.width >= 100 {
-		shortcuts = "[Tab] Switch  [Space] Mark  [u] Upload  [d] Download  [n] Mkdir  [r] Rename  [x] Delete  [c] Chmod  [q] Exit"
-	} else if m.width >= 60 {
-		shortcuts = "[Tab] Switch  [Space] Mark  [u] Up  [d] Down  [n] Mkdir  [r] Ren  [x] Del  [q] Exit"
-	} else {
-		shortcuts = "[Tab] Switch [u] Up [d] Down [n] Mkdir [q] Exit"
-	}
-	return footerBarStyle.Width(m.width - 2).MaxWidth(m.width - 2).Render(shortcuts)
+	// No keymap cheatsheet here: keybindings are shown exclusively by the
+	// app-level help footer (helpfooter, ScreenSFTP state). This footer line
+	// is only used for toasts and transfer progress.
+	return ""
 }
 
 func (m Model) renderModalOverlay(background string) string {

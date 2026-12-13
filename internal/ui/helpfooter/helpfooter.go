@@ -64,6 +64,7 @@ type KeyMap struct {
 
 	// SFTP
 	SwitchPane key.Binding
+	SFTPMark   key.Binding
 	SFTPUpload key.Binding
 	SFTPDown   key.Binding
 	SFTPNewDir key.Binding
@@ -108,12 +109,13 @@ func DefaultKeyMap() KeyMap {
 		Detach: key.NewBinding(key.WithKeys("f12"), key.WithHelp("f12", "detach shell")),
 
 		SwitchPane: key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch pane")),
+		SFTPMark:   key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "mark")),
 		SFTPUpload: key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "upload")),
 		SFTPDown:   key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "download")),
 		SFTPNewDir: key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "mkdir")),
 		SFTPRename: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "rename")),
 		SFTPDelete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
-		SFTPChmod:  key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "chmod")),
+		SFTPChmod:  key.NewBinding(key.WithKeys("c", "m"), key.WithHelp("c/m", "chmod")),
 		SFTPClose:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
 	}
 }
@@ -193,7 +195,7 @@ func (m Model) ShortHelp() []key.Binding {
 	case ScreenSessionHub:
 		return []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help}
 	case ScreenSFTP:
-		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
+		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
@@ -301,8 +303,8 @@ func (m Model) FullHelp() [][]key.Binding {
 		}
 	case ScreenSFTP:
 		return [][]key.Binding{
-			{m.keys.SwitchPane, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir},
-			{m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose},
+			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown},
+			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose},
 		}
 	case ScreenShell:
 		return [][]key.Binding{
@@ -326,7 +328,11 @@ func (a customKeyMapAdapter) FullHelp() [][]key.Binding {
 	return a.full
 }
 
-// View renders the help line(s).
+// View renders the help line(s). The footer deliberately has no explicit
+// background: it inherits the terminal's default background, so no bar color
+// is painted. (Previously an outer Background(ColorDarkBg) combined with
+// nested child styles whose ESC[0m resets cleared it, which painted the
+// background inconsistently.)
 func (m Model) View() string {
 	if m.showAll {
 		adapter := customKeyMapAdapter{
@@ -334,20 +340,17 @@ func (m Model) View() string {
 			full:  m.FullHelp(),
 		}
 
-		helpStr := m.help.View(adapter)
 		return lipgloss.NewStyle().
 			Width(m.width).
 			MaxWidth(m.width).
-			Background(theme.ColorDarkBg).
 			Padding(0, 1).
-			Render(strings.TrimSpace(helpStr))
+			Render(strings.TrimSpace(m.help.View(adapter)))
 	}
 
 	lines := m.renderShortHelpLines()
 	return lipgloss.NewStyle().
 		Width(m.width).
 		MaxWidth(m.width).
-		Background(theme.ColorDarkBg).
 		Padding(0, 1).
 		Render(strings.Join(lines, "\n"))
 }

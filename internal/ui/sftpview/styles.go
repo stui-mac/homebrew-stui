@@ -63,11 +63,6 @@ var (
 				Foreground(lipgloss.Color("#D787FF"))
 
 	// Status and footer styles
-	footerBarStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#888888")).
-			Background(lipgloss.Color("#181818")).
-			Padding(0, 1)
-
 	toastSuccessStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#00FFAF")).
 				Background(lipgloss.Color("#003311")).
