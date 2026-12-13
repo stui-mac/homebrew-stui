@@ -373,3 +373,46 @@ func TestSFTPView_Resize(t *testing.T) {
 		}
 	}
 }
+
+// TestViewFillsExactHeight verifies the rendered view occupies exactly the
+// window height in every footer state, so the app-level help footer always
+// lands on the terminal's last line.
+func TestViewFillsExactHeight(t *testing.T) {
+	const w, h = 100, 30
+	m := New(nil, "test-host", "/tmp", "/tmp", w, h)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+
+	assertHeight := func(state string) {
+		t.Helper()
+		lines := strings.Split(m.View(), "\n")
+		if len(lines) != h {
+			t.Errorf("%s: view rendered %d lines, want exactly %d", state, len(lines), h)
+		}
+	}
+
+	assertHeight("idle")
+
+	// Toast footer (1 line).
+	m.toastMsg = "copied 1 file"
+	m.toastIsError = false
+	m.toastExpiry = time.Now().Add(time.Minute)
+	assertHeight("toast")
+	m.toastMsg = ""
+
+	// Transfer progress footer (2 lines).
+	m.activeJob = &transfer.TransferJob{
+		ID:               "job1",
+		Type:             transfer.TransferDownload,
+		CurrentFile:      "big.bin",
+		TotalBytes:       1000,
+		TransferredBytes: 500,
+	}
+	assertHeight("transfer")
+	m.activeJob = nil
+
+	// Error toast footer.
+	m.toastMsg = "permission denied"
+	m.toastIsError = true
+	m.toastExpiry = time.Now().Add(time.Minute)
+	assertHeight("error toast")
+}

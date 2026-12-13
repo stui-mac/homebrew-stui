@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-
-	"stui/internal/ui/theme"
 )
 
 // View renders the dual-pane SFTP interface and any active modal dialogs.
@@ -24,7 +22,17 @@ func (m Model) View() string {
 	leftW := availW / 2
 	rightW := availW - leftW
 
-	paneHeight := m.height - 3
+	// Footer (toast / transfer progress) renders below the panes and is
+	// dynamic (0-2 lines), so measure it first and give the panes whatever
+	// vertical space is left. Each pane's rounded border adds 2 lines around
+	// the inner content height, so subtract that as well.
+	footerView := m.renderFooter()
+	footerH := 0
+	if footerView != "" {
+		footerH = lipgloss.Height(footerView)
+	}
+
+	paneHeight := m.height - footerH - 2
 	if paneHeight < 5 {
 		paneHeight = 5
 	}
@@ -33,7 +41,6 @@ func (m Model) View() string {
 	rightPaneView := m.renderPane(&m.remotePane, m.activePane == PaneRemote, rightW, paneHeight)
 
 	dualPanes := lipgloss.JoinHorizontal(lipgloss.Top, leftPaneView, " ", rightPaneView)
-	footerView := m.renderFooter()
 
 	baseView := dualPanes
 	if footerView != "" {
@@ -45,16 +52,6 @@ func (m Model) View() string {
 	}
 
 	return baseView
-}
-
-func (m Model) renderTabBar() string {
-	sshLabel := "  1: SSH Session  "
-	sftpLabel := "  2: SFTP Manager (Active)  "
-
-	sshTab := theme.ActionButtonStyle.Render(sshLabel)
-	sftpTab := theme.ActiveActionButtonStyle.Render(sftpLabel)
-
-	return lipgloss.JoinHorizontal(lipgloss.Center, sshTab, sftpTab)
 }
 
 func (m Model) renderPane(pane *PaneState, isActive bool, width, height int) string {
@@ -85,12 +82,16 @@ func (m Model) renderPane(pane *PaneState, isActive bool, width, height int) str
 		visibleRows = 1
 	}
 
+	// Note: these messages must occupy exactly one physical line. The height
+	// accounting below counts rows (elements), not wrapped/padded physical
+	// lines, so vertical Padding() here would make the pane taller than the
+	// height passed in.
 	if pane.Loading {
-		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Padding(1, 2).Render("Loading directory..."))
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Padding(0, 2).Render("Loading directory..."))
 	} else if pane.Err != nil {
-		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5F5F")).Padding(1, 2).Render(fmt.Sprintf("Error: %v", pane.Err)))
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5F5F")).Padding(0, 2).Render(fmt.Sprintf("Error: %v", pane.Err)))
 	} else if len(pane.Items) == 0 {
-		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Padding(1, 2).Render("Empty directory"))
+		rows = append(rows, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Padding(0, 2).Render("Empty directory"))
 	} else {
 		startIdx := pane.ScrollOffset
 		endIdx := startIdx + visibleRows
@@ -274,7 +275,13 @@ func renderColumns(mark, name, size, mode, modTime string, totalWidth int) strin
 	formattedMode := padRight(mode, modeW)
 	formattedTime := padLeft(modTime, modTimeW)
 
-	return fmt.Sprintf("%s %s %s %s %s", formattedMark, formattedName, formattedSize, formattedMode, formattedTime)
+	line := fmt.Sprintf("%s %s %s %s %s", formattedMark, formattedName, formattedSize, formattedMode, formattedTime)
+	// Guarantee exactly totalWidth characters so the line never wraps inside
+	// the pane border (nameW has a floor of 10, so narrow panes can overflow).
+	if len(line) > totalWidth {
+		return truncateEnd(line, totalWidth)
+	}
+	return line
 }
 
 func formatFileSize(size int64, isDir bool) string {
