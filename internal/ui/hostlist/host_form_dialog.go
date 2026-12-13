@@ -19,12 +19,11 @@ type HostFormDialog struct {
 	OriginalAlias string
 	IsEdit        bool
 
-	AliasInput     textinput.Model
-	HostNameInput  textinput.Model
-	UserInput      textinput.Model
-	PortInput      textinput.Model
-	IdentityInput  textinput.Model
-	ProxyJumpInput textinput.Model
+	AliasInput    textinput.Model
+	HostNameInput textinput.Model
+	UserInput     textinput.Model
+	PortInput     textinput.Model
+	IdentityInput textinput.Model
 
 	AvailableKeys   []sshkey.SSHKey
 	keyPickerOpen   bool
@@ -55,9 +54,6 @@ func NewHostFormDialog(entry *sshconfig.HostEntry, keys ...[]sshkey.SSHKey) Host
 	idFile := textinput.New()
 	idFile.Placeholder = "e.g. ~/.ssh/id_ed25519"
 
-	jump := textinput.New()
-	jump.Placeholder = "e.g. bastion-host"
-
 	isEdit := false
 	origAlias := ""
 
@@ -73,7 +69,6 @@ func NewHostFormDialog(entry *sshconfig.HostEntry, keys ...[]sshkey.SSHKey) Host
 		if len(entry.IdentityFiles) > 0 {
 			idFile.SetValue(strings.Join(entry.IdentityFiles, ", "))
 		}
-		jump.SetValue(entry.ProxyJump)
 	}
 
 	var availKeys []sshkey.SSHKey
@@ -89,7 +84,6 @@ func NewHostFormDialog(entry *sshconfig.HostEntry, keys ...[]sshkey.SSHKey) Host
 		UserInput:       user,
 		PortInput:       port,
 		IdentityInput:   idFile,
-		ProxyJumpInput:  jump,
 		AvailableKeys:   availKeys,
 		keyPickerOpen:   false,
 		keyPickerCursor: 0,
@@ -100,12 +94,12 @@ func NewHostFormDialog(entry *sshconfig.HostEntry, keys ...[]sshkey.SSHKey) Host
 }
 
 func (d *HostFormDialog) nextField() {
-	d.focusedField = (d.focusedField + 1) % 6
+	d.focusedField = (d.focusedField + 1) % 5
 	d.updateFocus()
 }
 
 func (d *HostFormDialog) prevField() {
-	d.focusedField = (d.focusedField + 5) % 6
+	d.focusedField = (d.focusedField + 4) % 5
 	d.updateFocus()
 }
 
@@ -115,7 +109,6 @@ func (d *HostFormDialog) updateFocus() {
 	d.UserInput.Blur()
 	d.PortInput.Blur()
 	d.IdentityInput.Blur()
-	d.ProxyJumpInput.Blur()
 
 	switch d.focusedField {
 	case 0:
@@ -128,8 +121,6 @@ func (d *HostFormDialog) updateFocus() {
 		d.PortInput.Focus()
 	case 4:
 		d.IdentityInput.Focus()
-	case 5:
-		d.ProxyJumpInput.Focus()
 	}
 }
 
@@ -270,7 +261,6 @@ func (d *HostFormDialog) Update(msg tea.Msg) (bool, *sshconfig.HostEntry, tea.Cm
 				User:          strings.TrimSpace(d.UserInput.Value()),
 				Port:          p,
 				IdentityFiles: idFiles,
-				ProxyJump:     strings.TrimSpace(d.ProxyJumpInput.Value()),
 			}
 			return true, entry, nil
 		}
@@ -288,8 +278,6 @@ func (d *HostFormDialog) Update(msg tea.Msg) (bool, *sshconfig.HostEntry, tea.Cm
 		d.PortInput, cmd = d.PortInput.Update(msg)
 	case 4:
 		d.IdentityInput, cmd = d.IdentityInput.Update(msg)
-	case 5:
-		d.ProxyJumpInput, cmd = d.ProxyJumpInput.Update(msg)
 	}
 
 	return false, nil, cmd
@@ -337,20 +325,19 @@ func (d HostFormDialog) View() string {
 		title = fmt.Sprintf("Edit SSH Host: %s", d.OriginalAlias)
 	}
 
-	labels := []string{"Host Alias:", "HostName / IP:", "User:", "Port:", "Identity File:", "Proxy Jump:"}
+	labels := []string{"Host Alias:", "HostName / IP:", "User:", "Port:", "Identity File:"}
 	inputs := []string{
 		d.AliasInput.View(),
 		d.HostNameInput.View(),
 		d.UserInput.View(),
 		d.PortInput.View(),
 		d.IdentityInput.View(),
-		d.ProxyJumpInput.View(),
 	}
 
 	var lines []string
 	lines = append(lines, dialogTitleStyle.Render(title))
 
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 5; i++ {
 		lblStyle := fieldLabelStyle
 		if d.focusedField == i {
 			lblStyle = fieldActiveLabelStyle

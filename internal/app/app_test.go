@@ -523,7 +523,7 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 	}
 }
 
-func TestAppModel_MultiServerConcurrentSessions(t *testing.T) {
+func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
@@ -564,9 +564,16 @@ func TestAppModel_MultiServerConcurrentSessions(t *testing.T) {
 		t.Fatalf("expected prod-server session to remain retained in background")
 	}
 
-	// 4. Connect to Server B (staging-server)
+	// 4. Connect to Server B (staging-server): the single-connection policy
+	// tears down the existing prod-server session first.
 	hostB := sshconfig.HostEntry{Alias: "staging-server", HostName: "10.0.0.50", User: "ubuntu", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: hostB})
+	if _, ok := app.Sessions["prod-server"]; ok {
+		t.Fatalf("expected prod-server to be disconnected by the single-connection policy")
+	}
+	if s := stateOf(app, "prod-server"); s != sshconfig.StateDisconnected {
+		t.Fatalf("expected prod-server badge Disconnected, got %v", s)
+	}
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{
 			Host:  "staging-server",
@@ -584,80 +591,32 @@ func TestAppModel_MultiServerConcurrentSessions(t *testing.T) {
 		t.Fatalf("expected staging-server SFTP screen, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
 	}
 
-	// 6. Verify tabs across multiple servers and screens (Hosts, Keys, SSH, Shell, SFTP per server)
+	// 6. Only one server has tabs now (Hosts, Keys, SSH, Shell, SFTP)
 	tabs := app.Tabs()
-	if len(tabs) != 8 {
-		t.Fatalf("expected 8 tabs (Hosts + Keys + 3 per server), got %d: %#v", len(tabs), tabs)
+	if len(tabs) != 5 {
+		t.Fatalf("expected 5 tabs (Hosts + Keys + 3 for the single server), got %d: %#v", len(tabs), tabs)
 	}
 	if tabs[0].Title != "Hosts" || tabs[1].Title != "Keys" ||
-		tabs[2].Title != "prod-server (SSH)" || tabs[3].Title != "prod-server (Shell)" || tabs[4].Title != "prod-server (SFTP)" ||
-		tabs[5].Title != "staging-server (SSH)" || tabs[6].Title != "staging-server (Shell)" || tabs[7].Title != "staging-server (SFTP)" {
+		tabs[2].Title != "staging-server (SSH)" || tabs[3].Title != "staging-server (Shell)" || tabs[4].Title != "staging-server (SFTP)" {
 		t.Fatalf("unexpected tab layout: %#v", tabs)
 	}
 
-	// Verify Header rendering includes tab bar
 	view := app.View()
-	if !strings.Contains(view, "1: Hosts") || !strings.Contains(view, "2: Keys") || !strings.Contains(view, "3: prod-server (SSH)") || !strings.Contains(view, "8: staging-server (SFTP)") {
-		t.Errorf("expected view to contain multi-server unstacked tab bar, got %q", view)
+	if !strings.Contains(view, "1: Hosts") || !strings.Contains(view, "2: Keys") || !strings.Contains(view, "3: staging-server (SSH)") {
+		t.Errorf("expected view to contain single-server tab bar, got %q", view)
+	}
+	if strings.Contains(view, "prod-server (SSH)") {
+		t.Errorf("expected no prod-server tabs after policy disconnect, got %q", view)
 	}
 
-	// 7. Test cycling tabs via NextTab / PrevTab
-	// Current is tab 8 (staging-server SFTP, index 7). NextTab should wrap to tab 1 (Hosts, index 0)
-	_, _ = app.Update(NextScreenMsg{})
-	if app.ActiveScreen != ScreenHostList || app.HostList.ActiveTab() != hostlist.TabHosts {
-		t.Fatalf("expected next tab to be ScreenHostList TabHosts, got screen=%d tab=%v", app.ActiveScreen, app.HostList.ActiveTab())
-	}
-
-	// NextTab to tab 2 (Keys)
-	_, _ = app.Update(NextScreenMsg{})
-	if app.ActiveScreen != ScreenHostList || app.HostList.ActiveTab() != hostlist.TabKeys {
-		t.Fatalf("expected next tab to be Keys tab, got screen=%d tab=%v", app.ActiveScreen, app.HostList.ActiveTab())
-	}
-
-	// NextTab to tab 3 (prod-server SSH)
-	_, _ = app.Update(NextScreenMsg{})
-	if app.ActiveScreen != ScreenSessionHub || app.ActiveHost != "prod-server" {
-		t.Fatalf("expected prod-server SSH, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
-	}
-
-	// NextTab to tab 4 (prod-server Shell)
-	_, _ = app.Update(NextScreenMsg{})
-	// NextTab to tab 5 (prod-server SFTP)
-	_, _ = app.Update(NextScreenMsg{})
-	if app.ActiveScreen != ScreenSFTP || app.ActiveHost != "prod-server" {
-		t.Fatalf("expected prod-server SFTP, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
-	}
-
-	// Test Number Key Direct Switching: '1' -> Hosts, '2' -> Keys, '5' -> prod-server SFTP
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
-	if app.ActiveScreen != ScreenHostList || app.HostList.ActiveTab() != hostlist.TabHosts {
-		t.Fatalf("expected key '1' to switch to Hosts, got screen=%d", app.ActiveScreen)
-	}
-
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	if app.ActiveScreen != ScreenHostList || app.HostList.ActiveTab() != hostlist.TabKeys {
-		t.Fatalf("expected key '2' to switch to Keys, got screen=%d", app.ActiveScreen)
-	}
-
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
-	if app.ActiveScreen != ScreenSFTP || app.ActiveHost != "prod-server" {
-		t.Fatalf("expected key '5' to switch to prod-server SFTP, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
-	}
-
-	// 8. Test selecting prod-server from HostList switches directly to existing active session
-	_, _ = app.Update(SwitchToTabMsg{Index: 0}) // Switch to Hosts tab
+	// 7. Reconnecting to the already-disconnected prod-server works again
+	_, _ = app.Update(SwitchToTabMsg{Index: 0})
 	_, _ = app.Update(hostlist.ConnectMsg{Host: hostA})
-	if app.ActiveScreen != ScreenSFTP || app.ActiveHost != "prod-server" {
-		t.Fatalf("expected quick switch to prod-server active SFTP screen from hostlist, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
+	if app.ActiveScreen != ScreenConnecting || app.connectingHost != "prod-server" {
+		t.Fatalf("expected connecting screen for prod-server, got screen=%d host=%s", app.ActiveScreen, app.connectingHost)
 	}
-
-	// 9. Disconnect staging-server: prod-server remains connected and intact
-	_, _ = app.Update(sessionhub.DisconnectMsg{Host: "staging-server"})
-	if len(app.Sessions) != 1 || app.Sessions["prod-server"] == nil {
-		t.Fatalf("expected prod-server to remain active after staging-server disconnect")
-	}
-	if app.ActiveHost != "prod-server" {
-		t.Fatalf("expected active host to fallback to prod-server, got %s", app.ActiveHost)
+	if _, ok := app.Sessions["staging-server"]; ok {
+		t.Fatalf("expected staging-server to be disconnected when reconnecting to prod-server")
 	}
 }
 

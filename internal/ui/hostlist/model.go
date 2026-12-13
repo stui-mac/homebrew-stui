@@ -2,6 +2,7 @@ package hostlist
 
 import (
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -187,6 +188,19 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		m.SetHostState(msg.Alias, msg.State)
 
 	case HostsLoadedMsg:
+		// Carry over runtime connection states across the reload so live
+		// sessions don't lose their badges just because the SSH config was
+		// re-read from disk (fresh entries carry a zero-value state).
+		prevStates := make(map[string]sshconfig.ConnectionState, len(m.hosts))
+		for _, h := range m.hosts {
+			prevStates[h.Alias] = h.ConnectionState
+		}
+		for i := range msg.Hosts {
+			if s, ok := prevStates[msg.Hosts[i].Alias]; ok {
+				msg.Hosts[i].ConnectionState = s
+				log.Printf("[hostlist] Reload preserved connection state for %q: %v", msg.Hosts[i].Alias, s)
+			}
+		}
 		m.SetHosts(msg.Hosts)
 		m.SetWarnings(msg.Warnings)
 

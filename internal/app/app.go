@@ -66,9 +66,11 @@ type AppModel struct {
 	ToastIsError bool
 	ToastExpiry  time.Time
 
-	// Connection context
-	connectCtx     context.Context
-	cancelConnect  context.CancelFunc
+	// Connection context. Tracked per host so that starting a connection to
+	// one host never cancels another host's live master session (ssh runs
+	// under exec.CommandContext tied to this context).
+	connectCancels map[string]context.CancelFunc
+
 	connectingHost string
 
 	mu       sync.Mutex
@@ -174,18 +176,19 @@ func New(cfg AppConfig) (*AppModel, error) {
 	hubModel := sessionhub.New(dummyHost, nil, w, contentH)
 
 	app := &AppModel{
-		Config:        cfg,
-		ActiveScreen:  ScreenHostList,
-		Width:         w,
-		Height:        h,
-		Sessions:      make(map[string]*ServerSession),
-		SessionOrder:  nil,
-		HostList:      hlModel,
-		Connecting:    connModel,
-		SessionHub:    hubModel,
-		Footer:        footerModel,
-		MasterManager: mgr,
-		Bundle:        b,
+		Config:         cfg,
+		ActiveScreen:   ScreenHostList,
+		Width:          w,
+		Height:         h,
+		Sessions:       make(map[string]*ServerSession),
+		SessionOrder:   nil,
+		connectCancels: make(map[string]context.CancelFunc),
+		HostList:       hlModel,
+		Connecting:     connModel,
+		SessionHub:     hubModel,
+		Footer:         footerModel,
+		MasterManager:  mgr,
+		Bundle:         b,
 	}
 
 	// If initial TargetHost was requested via CLI, queue it
@@ -531,7 +534,10 @@ func (m *AppModel) removeSession(hostAlias string) {
 	}
 	m.SessionOrder = newOrder
 
-	if m.ActiveHost == hostAlias {
+	if m.ActiveHost == hostAlias && m.ActiveScreen != ScreenConnecting {
+		// Never navigate away from the connecting screen here: the connecting
+		// flow owns navigation while an attempt is in flight, and a StateLost
+		// for a different host must not strand the user mid-connect.
 		if len(m.SessionOrder) > 0 {
 			m.ActiveHost = m.SessionOrder[len(m.SessionOrder)-1]
 			sess := m.Sessions[m.ActiveHost]
@@ -552,6 +558,46 @@ func (m *AppModel) removeSession(hostAlias string) {
 			m.syncActivePointers()
 			m.Footer.SetState(helpfooter.ScreenHostList)
 		}
+	}
+}
+
+// disconnectAllSessions tears down every live session (SFTP client, embedded
+// shell, master connection) so that stui keeps at most one host connection
+// active at a time. The master process shutdown runs off the UI loop because
+// MasterManager.Stop can block for seconds on a hung ssh. Returns nil when no
+// session is active.
+func (m *AppModel) disconnectAllSessions() tea.Cmd {
+	if len(m.Sessions) == 0 {
+		return nil
+	}
+
+	aliases := make([]string, 0, len(m.Sessions))
+	for alias, sess := range m.Sessions {
+		if sess == nil {
+			continue
+		}
+		if sess.SFTPClient != nil {
+			_ = sess.SFTPClient.Close()
+			sess.SFTPClient = nil
+		}
+		aliases = append(aliases, alias)
+	}
+	if len(aliases) == 0 {
+		return nil
+	}
+
+	for _, alias := range aliases {
+		m.HostList.SetHostState(alias, sshconfig.StateDisconnected)
+		m.removeSession(alias)
+	}
+	log.Printf("[app] Single-connection policy: disconnecting existing session(s) %v", aliases)
+
+	mgr := m.MasterManager
+	return func() tea.Msg {
+		for _, alias := range aliases {
+			_ = mgr.Stop(alias)
+		}
+		return nil
 	}
 }
 
@@ -643,11 +689,14 @@ func (m *AppModel) startConnectCmd(host sshconfig.HostEntry) tea.Cmd {
 	return func() tea.Msg {
 		log.Printf("[app] Initiating master connection to %q (HostName=%s, User=%s, Port=%d)", host.Alias, host.HostName, host.User, host.Port)
 		m.mu.Lock()
-		if m.cancelConnect != nil {
-			m.cancelConnect()
+		// Only cancel a previous attempt for the SAME host. Cancelling a
+		// shared context here would kill any other host's live master
+		// session, since ssh runs under exec.CommandContext bound to it.
+		if prevCancel, ok := m.connectCancels[host.Alias]; ok {
+			prevCancel()
 		}
-		m.connectCtx, m.cancelConnect = context.WithCancel(context.Background())
-		ctx := m.connectCtx
+		ctx, cancel := context.WithCancel(context.Background())
+		m.connectCancels[host.Alias] = cancel
 		m.mu.Unlock()
 
 		// Attach the master ssh process to a fresh PTY. With a controlling
@@ -761,8 +810,36 @@ func (m *AppModel) isModalActive() bool {
 	return false
 }
 
+// syncHostStates reconciles the host list badges with the live session table
+// so they can never drift from reality: a host is Connected exactly when it
+// has an entry in m.Sessions, regardless of which code path last touched the
+// badge (config reloads, error banners, stale state updates, ...). Hosts in
+// the transient StateLost state keep their badge until they reconnect.
+func (m *AppModel) syncHostStates() {
+	for _, h := range m.HostList.Hosts() {
+		if h.ConnectionState == sshconfig.StateLost {
+			continue
+		}
+		desired := sshconfig.StateDisconnected
+		if _, ok := m.Sessions[h.Alias]; ok {
+			desired = sshconfig.StateConnected
+		}
+		if h.ConnectionState != desired {
+			log.Printf("[app] syncHostStates: reconciling badge for %q: %v -> %v", h.Alias, h.ConnectionState, desired)
+			m.HostList.SetHostState(h.Alias, desired)
+		}
+	}
+}
+
 // Update handles top-level routing of messages across screens.
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.update(msg)
+	app := model.(*AppModel)
+	app.syncHostStates()
+	return app, cmd
+}
+
+func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
@@ -786,6 +863,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		hostAlias := msg.Update.Host
 		log.Printf("[app] MasterStateMsg: host=%q state=%v err=%v", hostAlias, msg.Update.State, msg.Update.Err)
 		if msg.Update.State == master.StateConnected {
+			// Single-connection policy (defense in depth): if a session for a
+			// different host somehow came up while another is live, drop the
+			// older one so exactly one connection remains.
+			if _, isCurrent := m.Sessions[hostAlias]; !isCurrent && len(m.Sessions) > 0 {
+				if cmd := m.disconnectAllSessions(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
 			m.HostList.SetHostState(hostAlias, sshconfig.StateConnected)
 
 			// Find host entry
@@ -844,6 +929,10 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					sess.SFTPClient = nil
 				}
 			}
+			// If the session was already removed (e.g. a deliberate disconnect
+			// as part of the single-connection policy), the late state event is
+			// just teardown noise — no user-facing error.
+			_, wasTracked := m.Sessions[hostAlias]
 			m.removeSession(hostAlias)
 			if m.ActiveScreen == ScreenConnecting && m.connectingHost == hostAlias {
 				errMsg := "Connection dropped"
@@ -854,7 +943,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// stranding the user on a dead spinner with no way out.
 				m.leaveConnectingScreen()
 				cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
-			} else {
+			} else if wasTracked {
 				cmds = append(cmds, m.setToast(fmt.Sprintf("Connection lost to %s", hostAlias), true, 5*time.Second))
 			}
 		} else {
@@ -893,6 +982,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case hostlist.ConnectMsg:
 		log.Printf("[app] User selected host to connect: %s", msg.Host.Alias)
+		// An attempt for this host is already in flight: stay on the
+		// connecting screen instead of restarting it. Restarting would
+		// cancel the in-progress ssh and fail with ErrAlreadyRunning.
+		if m.ActiveScreen == ScreenConnecting && m.connectingHost == msg.Host.Alias {
+			return m, nil
+		}
 		// If host is already connected, switch to its active screen directly
 		if sess, ok := m.Sessions[msg.Host.Alias]; ok && sess != nil {
 			m.ActiveHost = msg.Host.Alias
@@ -909,6 +1004,13 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			cmds = append(cmds, m.setToast(fmt.Sprintf("Switched to active session for %s", msg.Host.Alias), false, 2*time.Second))
 			return m, tea.Batch(cmds...)
+		}
+
+		// Single-connection policy: stui keeps at most one live session. If
+		// the user picks a different host from the list, tear the existing
+		// connection down before starting the new attempt.
+		if cmd := m.disconnectAllSessions(); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 
 		m.SelectedHost = &msg.Host
@@ -1050,11 +1152,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case connecting.CancelConnectMsg:
 		log.Printf("[app] User canceled connecting to host: %s", msg.Host)
 		m.mu.Lock()
-		if m.cancelConnect != nil {
+		if cancel, ok := m.connectCancels[msg.Host]; ok {
 			// Cancelling the context kills the ssh process via
 			// exec.CommandContext; this never blocks.
-			m.cancelConnect()
-			m.cancelConnect = nil
+			cancel()
+			delete(m.connectCancels, msg.Host)
 		}
 		m.mu.Unlock()
 
@@ -1522,9 +1624,9 @@ func (m *AppModel) Shutdown() error {
 	m.shutdown = true
 	log.Printf("[app] Shutting down application and active master sessions...")
 
-	if m.cancelConnect != nil {
-		m.cancelConnect()
-		m.cancelConnect = nil
+	for host, cancel := range m.connectCancels {
+		cancel()
+		delete(m.connectCancels, host)
 	}
 	m.mu.Unlock()
 
