@@ -63,18 +63,26 @@ type MasterSession struct {
 	extraEnv     []string
 	outputWriter io.Writer
 
-	mu        sync.RWMutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	stopped   bool
-	readyOnce sync.Once
-	readyChan chan struct{}
-	waitDone  chan struct{}
+	mu      sync.RWMutex
+	run     *sessionRun
+	stopped bool
 
 	serverAliveInterval int
 	serverAliveCountMax int
 	pollInterval        time.Duration
 	stopTimeout         time.Duration
+}
+
+// sessionRun holds the per-start lifecycle state of a single Start run.
+// Each Start creates a fresh instance and goroutines belonging to a run keep
+// referencing it via the pointer, so reconnecting while a previous run's
+// goroutines are still winding down cannot race with their accesses.
+type sessionRun struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	readyOnce sync.Once
+	readyChan chan struct{}
+	waitDone  chan struct{}
 }
 
 // Option configures a MasterSession.
@@ -219,6 +227,17 @@ func (s *MasterSession) GetState() State {
 // IsConnected reports whether the master session is in StateConnected.
 func (s *MasterSession) IsConnected() bool {
 	return s.GetState() == StateConnected
+}
+
+// Process returns the OS process of the running master ssh command, or nil if
+// no master process is currently running. Safe to call from any goroutine.
+func (s *MasterSession) Process() *os.Process {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Cmd == nil {
+		return nil
+	}
+	return s.Cmd.Process
 }
 
 // emitState sends a StateUpdate non-blockingly to StateChan.
@@ -376,11 +395,13 @@ drainLoop:
 		return fmt.Errorf("failed to construct environment: %w", err)
 	}
 
-	s.ctx, s.cancel = context.WithCancel(ctx)
+	run := &sessionRun{
+		readyChan: make(chan struct{}),
+		waitDone:  make(chan struct{}),
+	}
+	run.ctx, run.cancel = context.WithCancel(ctx)
+	s.run = run
 	s.stopped = false
-	s.readyChan = make(chan struct{})
-	s.waitDone = make(chan struct{})
-	s.readyOnce = sync.Once{}
 	s.State = StateConnecting
 	s.mu.Unlock()
 
@@ -408,7 +429,7 @@ drainLoop:
 
 	log.Printf("[master:%s] Launching OpenSSH: %s %s", s.Host, sshBin, strings.Join(args, " "))
 
-	cmd := exec.CommandContext(s.ctx, sshBin, args...)
+	cmd := exec.CommandContext(run.ctx, sshBin, args...)
 	cmd.Env = env
 
 	if s.cmdHook != nil {
@@ -429,7 +450,7 @@ drainLoop:
 		}
 
 		watcher := newTokenWatcher("STUI_READY", func() {
-			s.markConnected()
+			s.markConnected(run)
 		}, downstream)
 
 		cmd.Stdout = watcher
@@ -453,10 +474,10 @@ drainLoop:
 	s.mu.Unlock()
 
 	// 1. Fallback socket check polling goroutine
-	go s.pollReadiness(s.ctx)
+	go s.pollReadiness(run)
 
 	// 2. Lifecycle supervision goroutine
-	go s.monitorProcess()
+	go s.monitorProcess(run, cmd)
 
 	return nil
 }
@@ -465,14 +486,25 @@ drainLoop:
 // e.g. because a PTY-attached caller observed the STUI_READY token in the
 // terminal stream. Safe to call multiple times and from any goroutine.
 func (s *MasterSession) MarkReady() {
-	s.markConnected()
+	s.mu.RLock()
+	run := s.run
+	s.mu.RUnlock()
+	if run != nil {
+		s.markConnected(run)
+	}
 }
 
 // markConnected transitions state to Connected upon detecting readiness.
-func (s *MasterSession) markConnected() {
-	s.readyOnce.Do(func() {
-		log.Printf("[master:%s] Control socket ready and verified, transitioning to Connected", s.Host)
+// It is a no-op if the given run is no longer the current one (e.g. after a
+// stop/reconnect cycle), so stale callbacks from a previous run are ignored.
+func (s *MasterSession) markConnected(run *sessionRun) {
+	run.readyOnce.Do(func() {
 		s.mu.Lock()
+		if s.run != run {
+			s.mu.Unlock()
+			return
+		}
+		log.Printf("[master:%s] Control socket ready and verified, transitioning to Connected", s.Host)
 		if s.State == StateConnecting {
 			s.State = StateConnected
 			s.mu.Unlock()
@@ -480,26 +512,26 @@ func (s *MasterSession) markConnected() {
 		} else {
 			s.mu.Unlock()
 		}
-		close(s.readyChan)
+		close(run.readyChan)
 	})
 }
 
 // pollReadiness repeatedly checks socket readiness during the connecting phase.
-func (s *MasterSession) pollReadiness(ctx context.Context) {
+func (s *MasterSession) pollReadiness(run *sessionRun) {
 	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-run.ctx.Done():
 			return
-		case <-s.readyChan:
+		case <-run.readyChan:
 			return
-		case <-s.waitDone:
+		case <-run.waitDone:
 			return
 		case <-ticker.C:
 			if err := s.Check(); err == nil {
-				s.markConnected()
+				s.markConnected(run)
 				return
 			}
 		}
@@ -507,8 +539,8 @@ func (s *MasterSession) pollReadiness(ctx context.Context) {
 }
 
 // monitorProcess waits for process termination and emits state updates.
-func (s *MasterSession) monitorProcess() {
-	waitErr := s.Cmd.Wait()
+func (s *MasterSession) monitorProcess(run *sessionRun, cmd *exec.Cmd) {
+	waitErr := cmd.Wait()
 
 	s.mu.Lock()
 	wasStopped := s.stopped
@@ -520,7 +552,7 @@ func (s *MasterSession) monitorProcess() {
 
 	// Clean up socket file immediately upon exit
 	_ = socket.Remove(s.SocketPath)
-	close(s.waitDone)
+	close(run.waitDone)
 
 	s.mu.Lock()
 	if wasStopped {
@@ -600,14 +632,14 @@ func (s *MasterSession) Stop() error {
 		return nil
 	}
 	s.stopped = true
+	run := s.run
 	cmd := s.Cmd
-	cancel := s.cancel
 	s.mu.Unlock()
 
 	log.Printf("[master:%s] Stopping master session (current state=%v)", s.Host, s.State)
 
-	if cancel != nil {
-		cancel()
+	if run != nil && run.cancel != nil {
+		run.cancel()
 	}
 
 	// 1. Issue graceful exit command
@@ -616,9 +648,10 @@ func (s *MasterSession) Stop() error {
 	}
 
 	// 2. Wait for process termination with timeout
-	if s.waitDone != nil {
+	if run != nil {
+		waitDone := run.waitDone
 		select {
-		case <-s.waitDone:
+		case <-waitDone:
 			// Terminated cleanly
 		case <-time.After(s.stopTimeout):
 			// 3. Fallback SIGTERM
@@ -626,13 +659,13 @@ func (s *MasterSession) Stop() error {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
 			select {
-			case <-s.waitDone:
+			case <-waitDone:
 			case <-time.After(500 * time.Millisecond):
 				// 4. Fallback SIGKILL
 				if cmd != nil && cmd.Process != nil {
 					_ = cmd.Process.Kill()
 				}
-				<-s.waitDone
+				<-waitDone
 			}
 		}
 	}

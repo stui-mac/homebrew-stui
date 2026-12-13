@@ -18,7 +18,6 @@ IDENTITY="${2:--}"
 ARCH=$(uname -m)
 case "$ARCH" in
   arm64)  GOARCH=arm64; BREW_ARCH=arm64 ;;
-  x86_64) GOARCH=amd64; BREW_ARCH=amd64 ;;
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 

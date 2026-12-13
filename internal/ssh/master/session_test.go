@@ -303,8 +303,8 @@ func TestMasterSession_DropDetectionUnder100ms(t *testing.T) {
 	}()
 
 	killTime := time.Now()
-	if session.Cmd != nil && session.Cmd.Process != nil {
-		_ = session.Cmd.Process.Signal(syscall.SIGKILL)
+	if proc := session.Process(); proc != nil {
+		_ = proc.Signal(syscall.SIGKILL)
 	}
 
 	// Monitor when state becomes Lost
