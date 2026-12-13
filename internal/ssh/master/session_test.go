@@ -88,7 +88,7 @@ case "$MODE" in
         touch "$SOCK"
         trap 'rm -f "$SOCK"; exit 0' TERM INT
         while true; do
-            sleep 0.05
+            sleep 0.05 >/dev/null 2>&1
         done
         ;;
     hang)
@@ -96,7 +96,7 @@ case "$MODE" in
         touch "$SOCK"
         echo "STUI_READY"
         while true; do
-            sleep 0.05
+            sleep 0.05 >/dev/null 2>&1
         done
         ;;
     success|*)
@@ -105,7 +105,7 @@ case "$MODE" in
         echo "STUI_READY"
         trap 'rm -f "$SOCK"; exit 0' TERM INT
         while [ -e "$SOCK" ]; do
-            sleep 0.05
+            sleep 0.05 >/dev/null 2>&1
         done
         exit 0
         ;;
