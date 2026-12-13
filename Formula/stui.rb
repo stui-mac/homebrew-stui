@@ -1,13 +1,13 @@
 class Stui < Formula
   desc "Custom Terminal SSH/SFTP Client with isolated OpenSSH & FIDO2/YubiKey support"
   homepage "https://github.com/noel/stui"
-  version "0.1.5"
+  version "0.1.6"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.1.5/stui-v0.1.5-darwin-arm64.tar.gz"
-      sha256 "c74c86823b1f2b3a969090695c61ec05058b5f671a489a06f1e520fca75fdaf5"
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.1.6/stui-v0.1.6-darwin-arm64.tar.gz"
+      sha256 "2244b1dab08bd4e8f44033774ec48fc42562fc3df71489c67fe085bd1895e282"
     end
   end
 
