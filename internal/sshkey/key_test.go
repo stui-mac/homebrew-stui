@@ -409,3 +409,73 @@ func TestResolveBinaryAndEnvAndFIDOProviders(t *testing.T) {
 	fidoProviders := FindStandardFIDOProviders()
 	t.Logf("Discovered standard FIDO providers on system: %v", fidoProviders)
 }
+
+func TestBuildKeyGenShellCmd(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	opts := KeyGenOptions{
+		Type:           "ed25519-sk",
+		Filename:       "id_sk_test",
+		Comment:        "test@example.com",
+		Passphrase:     "",
+		Resident:       true,
+		VerifyRequired: true,
+		Provider:       "/usr/lib/custom-fido.so",
+		KeyDir:         tmpDir,
+	}
+
+	cmd, err := BuildKeyGenShellCmd(opts, "")
+	if err != nil {
+		t.Fatalf("BuildKeyGenShellCmd failed: %v", err)
+	}
+	if cmd == nil {
+		t.Fatalf("expected non-nil cmd")
+	}
+	if cmd.Path == "" {
+		t.Fatalf("expected non-empty command path")
+	}
+
+	args := strings.Join(cmd.Args, " ")
+	if !strings.Contains(args, "-t ed25519-sk") {
+		t.Errorf("expected -t ed25519-sk in args, got: %s", args)
+	}
+	if !strings.Contains(args, "-f "+filepath.Join(tmpDir, "id_sk_test")) {
+		t.Errorf("expected -f with target path in args, got: %s", args)
+	}
+	if !strings.Contains(args, "-C test@example.com") {
+		t.Errorf("expected -C comment in args, got: %s", args)
+	}
+	if !strings.Contains(args, "-O resident") {
+		t.Errorf("expected -O resident in args, got: %s", args)
+	}
+	if !strings.Contains(args, "-O verify-required") {
+		t.Errorf("expected -O verify-required in args, got: %s", args)
+	}
+	if !strings.Contains(args, "-w /usr/lib/custom-fido.so") {
+		t.Errorf("expected -w provider in args, got: %s", args)
+	}
+	if cmd.Dir != tmpDir {
+		t.Errorf("expected cmd.Dir %q, got %q", tmpDir, cmd.Dir)
+	}
+	if cmd.Stdin != os.Stdin || cmd.Stdout != os.Stdout || cmd.Stderr != os.Stderr {
+		t.Errorf("expected Stdin, Stdout, Stderr to be hooked to OS standard handles")
+	}
+
+	// Verify that a nonexistent key dir creation succeeds and cmd is built for absolute filename paths
+	opts2 := KeyGenOptions{
+		Type:     "ecdsa-sk",
+		Filename: filepath.Join(tmpDir, "abs_sk_key"),
+		KeyDir:   tmpDir,
+	}
+	cmd2, err := BuildKeyGenShellCmd(opts2, "")
+	if err != nil {
+		t.Fatalf("BuildKeyGenShellCmd (absolute) failed: %v", err)
+	}
+	args2 := strings.Join(cmd2.Args, " ")
+	if !strings.Contains(args2, "-f "+filepath.Join(tmpDir, "abs_sk_key")) {
+		t.Errorf("expected absolute -f path in args, got: %s", args2)
+	}
+	if !strings.Contains(args2, "-t ecdsa-sk") {
+		t.Errorf("expected -t ecdsa-sk in args, got: %s", args2)
+	}
+}

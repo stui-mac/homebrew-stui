@@ -756,10 +756,103 @@ func generateWithSSHKeygen(opts KeyGenOptions, privPath, pubPath, bundleBinDir s
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("ssh-keygen failed (%v): %s", err, strings.TrimSpace(string(out)))
+		outStr := strings.TrimSpace(string(out))
+		// FIDO2/-sk key generation requires an interactive terminal for
+		// "touch your security key" prompts and PIN entry. In non-interactive
+		// contexts ssh-keygen fails reading the PIN from the terminal.
+		if IsFIDOKeyType(opts.Type) && (strings.Contains(strings.ToLower(outStr), "ioctl") ||
+			strings.Contains(strings.ToLower(outStr), "terminal") ||
+			strings.Contains(strings.ToLower(outStr), "pin")) {
+			return nil, fmt.Errorf("security key generation requires an interactive terminal (touch/PIN prompt): %s", outStr)
+		}
+		return nil, fmt.Errorf("ssh-keygen failed (%v): %s", err, outStr)
 	}
 
 	return ParsePublicKeyFile(pubPath)
+}
+
+// BuildKeyGenShellCmd constructs an *exec.Cmd to run ssh-keygen interactively (attached to a TTY)
+// so the user can respond to hardware prompts such as "Please touch your YubiKey" or PIN entry
+// when generating -sk (FIDO2/security key) keys. The caller is responsible for attaching the
+// command to a terminal (e.g. via tea.ExecProcess or a PTY session).
+func BuildKeyGenShellCmd(opts KeyGenOptions, bundleBinDir string) (*exec.Cmd, error) {
+	if opts.Type == "" {
+		opts.Type = "ed25519"
+	}
+	opts.Type = strings.ToLower(strings.TrimSpace(opts.Type))
+
+	keyDir := opts.KeyDir
+	if keyDir == "" {
+		keyDir = DefaultKeyDir()
+	} else {
+		var err error
+		keyDir, err = ExpandPath(keyDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := os.MkdirAll(keyDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create ssh key directory %q: %w", keyDir, err)
+	}
+
+	filename := opts.Filename
+	if filename == "" {
+		switch opts.Type {
+		case "ed25519-sk", "sk-ssh-ed25519@openssh.com":
+			filename = "id_ed25519_sk"
+		case "ecdsa-sk", "sk-ecdsa-sha2-nistp256@openssh.com":
+			filename = "id_ecdsa_sk"
+		default:
+			filename = "id_ed25519"
+		}
+	}
+
+	var privPath string
+	if filepath.IsAbs(filename) {
+		privPath = filename
+	} else {
+		privPath = filepath.Join(keyDir, filename)
+	}
+
+	binary, env := resolveBinaryAndEnv("ssh-keygen", bundleBinDir)
+	b := resolveBundle(bundleBinDir)
+
+	args := []string{
+		"-t", opts.Type,
+		"-f", privPath,
+		"-N", opts.Passphrase,
+	}
+
+	if opts.Comment != "" {
+		args = append(args, "-C", opts.Comment)
+	}
+	if opts.Resident {
+		args = append(args, "-O", "resident")
+	}
+	if opts.VerifyRequired {
+		args = append(args, "-O", "verify-required")
+	}
+
+	provider := opts.Provider
+	if provider == "" && b == nil && IsFIDOKeyType(opts.Type) {
+		fidoLibs := FindStandardFIDOProviders()
+		if len(fidoLibs) > 0 {
+			provider = fidoLibs[0]
+		}
+	}
+	if provider != "" {
+		args = append(args, "-w", provider)
+	}
+
+	cmd := exec.Command(binary, args...)
+	cmd.Dir = keyDir
+	cmd.Env = env
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	return cmd, nil
 }
 
 // DiscoverResidentKeys downloads and discovers resident keys from an attached FIDO2 authenticator (such as a YubiKey)

@@ -6,6 +6,7 @@ import (
 	"stui/internal/sftp/client"
 	"stui/internal/ssh/master"
 	"stui/internal/sshconfig"
+	"stui/internal/sshkey"
 	"stui/internal/ui/sessionhub"
 	"stui/internal/ui/sftpview"
 	"stui/internal/ui/shellrunner"
@@ -110,4 +111,10 @@ type SFTPClientErrorMsg struct {
 // ImportYubiKeyFinishedMsg signals that the interactive YubiKey ssh-keygen shell process exited.
 type ImportYubiKeyFinishedMsg struct {
 	Err error
+}
+
+// KeyGenFinishedMsg signals that the interactive security key (-sk) ssh-keygen process exited.
+type KeyGenFinishedMsg struct {
+	Err     error
+	Options sshkey.KeyGenOptions
 }

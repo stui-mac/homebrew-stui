@@ -1074,6 +1074,23 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.Bundle != nil {
 			bundleRoot = m.Bundle.Root()
 		}
+
+		// Security key (-sk) generation requires an interactive terminal: the
+		// security key needs a physical touch and possibly PIN entry. Hand the
+		// TTY over to ssh-keygen and return to the TUI when it exits.
+		if sshkey.IsFIDOKeyType(msg.Options.Type) {
+			cmd, buildErr := sshkey.BuildKeyGenShellCmd(msg.Options, bundleRoot)
+			if buildErr != nil {
+				log.Printf("[app] Error building interactive keygen command: %v", buildErr)
+				cmds = append(cmds, m.setToast(fmt.Sprintf("Key generation failed: %v", buildErr), true, 5*time.Second))
+			} else {
+				return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+					return KeyGenFinishedMsg{Err: err, Options: msg.Options}
+				})
+			}
+			break
+		}
+
 		key, err := sshkey.GenerateKey(msg.Options, bundleRoot)
 		if err != nil {
 			log.Printf("[app] Error generating key: %v", err)
@@ -1106,6 +1123,15 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.setToast(fmt.Sprintf("YubiKey import finished: %v", msg.Err), true, 4*time.Second))
 		} else {
 			cmds = append(cmds, m.setToast("✓ YubiKey import finished", false, 4*time.Second))
+		}
+
+	case KeyGenFinishedMsg:
+		log.Printf("[app] Interactive security key generation finished (err=%v)", msg.Err)
+		cmds = append(cmds, m.HostList.ReloadKeysCmd())
+		if msg.Err != nil {
+			cmds = append(cmds, m.setToast(fmt.Sprintf("Security key generation failed: %v", msg.Err), true, 5*time.Second))
+		} else {
+			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Generated %s key: %s", sshkey.FormatShortType(msg.Options.Type), msg.Options.Filename), false, 4*time.Second))
 		}
 
 	case hostlist.DeleteKeyMsg:
