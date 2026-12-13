@@ -47,8 +47,11 @@ func EnsureDir() (string, error) {
 	return dir, nil
 }
 
-// PathForHost generates a deterministic, short socket path for the given host alias.
-// Example: /tmp/stui-501/3a4f5c6d7e8b9012.sock
+// PathForHost generates a short socket path for the given host alias, unique
+// per running stui process. The name keeps a deterministic <hash> prefix but
+// is suffixed with the process ID so multiple concurrent instances never
+// collide on the same control socket.
+// Example: /tmp/stui-501/3a4f5c6d7e8b9012.4711.sock
 func PathForHost(host string) (string, error) {
 	dir, err := EnsureDir()
 	if err != nil {
@@ -57,11 +60,13 @@ func PathForHost(host string) (string, error) {
 	return PathForHostInDir(dir, host)
 }
 
-// PathForHostInDir generates a deterministic short socket path in the specified directory.
+// PathForHostInDir generates a short socket path in the specified directory.
+// The path shares a deterministic hash prefix for the host but includes the
+// PID suffix so separate stui instances can run against the same host.
 func PathForHostInDir(dir, host string) (string, error) {
 	h := sha256.Sum256([]byte(host))
 	shortHash := hex.EncodeToString(h[:])[:16]
-	sockName := fmt.Sprintf("%s.sock", shortHash)
+	sockName := fmt.Sprintf("%s.%d.sock", shortHash, os.Getpid())
 	sockPath := filepath.Join(dir, sockName)
 
 	if len(sockPath) >= MaxSocketPathLen {
