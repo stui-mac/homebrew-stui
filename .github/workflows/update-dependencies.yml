@@ -1,6 +1,8 @@
 name: Update SSH Dependencies
 
 on:
+  schedule:
+    - cron: '0 4 * * *' # Daily at 04:00 UTC
   workflow_dispatch:
     inputs:
       openssh_tag:
@@ -23,137 +25,94 @@ on:
         description: 'zlib Tag / Branch (e.g. v1.4)'
         required: false
         type: string
-      action:
-        description: 'Action to take after successful verification'
-        required: true
-        type: choice
-        default: 'direct_commit'
-        options:
-          - 'direct_commit'
-          - 'create_pr'
-          - 'verify_only'
-      branch:
-        description: 'Target branch'
-        required: false
-        type: string
-        default: 'main'
+
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  verify-build:
-    name: Verify Build on ${{ matrix.os }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            arch: arm64
-          - os: macos-13
-            arch: x86_64
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.branch || 'main' }}
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-
-      - name: Install build tools (CMake & pkg-config)
-        run: |
-          brew install cmake pkg-config
-
-      - name: Update versions.env with requested inputs
-        run: |
-          chmod +x scripts/update-versions.sh
-          ./scripts/update-versions.sh \
-            ${{ inputs.openssh_tag && format('--openssh "{0}"', inputs.openssh_tag) || '' }} \
-            ${{ inputs.openssl_tag && format('--openssl "{0}"', inputs.openssl_tag) || '' }} \
-            ${{ inputs.libcbor_tag && format('--libcbor "{0}"', inputs.libcbor_tag) || '' }} \
-            ${{ inputs.libfido2_tag && format('--libfido2 "{0}"', inputs.libfido2_tag) || '' }} \
-            ${{ inputs.zlib_tag && format('--zlib "{0}"', inputs.zlib_tag) || '' }}
-
-      - name: Build isolated OpenSSH bundle
-        run: |
-          sh build-stui.sh
-
-      - name: Verify static linkage and bundle integrity
-        run: |
-          . ./stui-env.sh
-          stui_verify
-
-      - name: Run Go test suite
-        run: |
-          go test -v ./...
-
-  apply-update:
-    name: Apply Version Updates
-    needs: verify-build
-    if: inputs.action != 'verify_only'
+  check-and-update:
+    name: Check for new releases & open PR
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.branch || 'main' }}
 
-      - name: Update versions.env with requested inputs
-        id: update_env
+      - name: Resolve target tags
+        id: tags
+        run: |
+          # Use manual inputs when provided; otherwise query upstream for the
+          # latest release tag of each dependency.
+          out=".latest-tags.env"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+             && [ -n "${{ inputs.openssh_tag }}${{ inputs.openssl_tag }}${{ inputs.libcbor_tag }}${{ inputs.libfido2_tag }}${{ inputs.zlib_tag }}" ]; then
+            {
+              [ -n "${{ inputs.openssh_tag }}" ]  && echo "OPENSSH_TAG=${{ inputs.openssh_tag }}"
+              [ -n "${{ inputs.openssl_tag }}" ]  && echo "OPENSSL_TAG=${{ inputs.openssl_tag }}"
+              [ -n "${{ inputs.libcbor_tag }}" ]  && echo "LIBCBOR_TAG=${{ inputs.libcbor_tag }}"
+              [ -n "${{ inputs.libfido2_tag }}" ] && echo "LIBFIDO2_TAG=${{ inputs.libfido2_tag }}"
+              [ -n "${{ inputs.zlib_tag }}" ]     && echo "ZLIB_TAG=${{ inputs.zlib_tag }}"
+            } > "$out" || true
+          else
+            ./scripts/check-latest-versions.sh > "$out"
+          fi
+
+          {
+            echo 'resolved<<EOF'
+            cat "$out"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update versions.env
+        id: update
         run: |
           chmod +x scripts/update-versions.sh
-          ./scripts/update-versions.sh \
-            ${{ inputs.openssh_tag && format('--openssh "{0}"', inputs.openssh_tag) || '' }} \
-            ${{ inputs.openssl_tag && format('--openssl "{0}"', inputs.openssl_tag) || '' }} \
-            ${{ inputs.libcbor_tag && format('--libcbor "{0}"', inputs.libcbor_tag) || '' }} \
-            ${{ inputs.libfido2_tag && format('--libfido2 "{0}"', inputs.libfido2_tag) || '' }} \
-            ${{ inputs.zlib_tag && format('--zlib "{0}"', inputs.zlib_tag) || '' }}
+          args=""
+          for var in OPENSSH_TAG OPENSSL_TAG LIBCBOR_TAG LIBFIDO2_TAG ZLIB_TAG; do
+            flag="--$(echo "$var" | sed 's/_TAG$//' | tr 'A-Z' 'a-z')"
+            val=$( { grep "^$var=" .latest-tags.env || true; } | cut -d= -f2-)
+            if [ -n "$val" ]; then
+              args="$args $flag \"$val\""
+            fi
+          done
+          # shellcheck disable=SC2086
+          ./scripts/update-versions.sh $args
 
           if git diff --quiet versions.env; then
-            echo "changed=false" >> $GITHUB_OUTPUT
-            echo "No changes in versions.env detected."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No new upstream releases; versions.env unchanged."
           else
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Changes detected in versions.env:"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "New versions detected:"
             git diff versions.env
           fi
 
-      - name: Commit and push directly to branch
-        if: inputs.action == 'direct_commit' && steps.update_env.outputs.changed == 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add versions.env
-          git commit -m "chore(deps): update SSH toolchain dependencies in versions.env"
-          git push origin ${{ github.event.inputs.branch || 'main' }}
-
       - name: Create Pull Request
-        if: inputs.action == 'create_pr' && steps.update_env.outputs.changed == 'true'
+        if: steps.update.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # A PAT is recommended: PRs created with GITHUB_TOKEN do not trigger
+          # CI workflows on the PR branch.
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           commit-message: "chore(deps): update SSH toolchain dependencies in versions.env"
           title: "chore(deps): update SSH dependencies"
           body: |
             Automated update of upstream SSH toolchain dependencies in `versions.env`.
-            
-            Verified successfully across macOS Apple Silicon (`arm64`) and Intel (`x86_64`) runners.
-          branch: "update-deps-${{ github.run_number }}"
-          base: ${{ github.event.inputs.branch || 'main' }}
+
+            Detected newer upstream release tags. Build verification runs via the
+            *Build & Verify OpenSSH Toolchain* workflow on this PR (macOS).
+          # Stable branch name: repeated daily runs update the same PR instead of
+          # opening duplicates.
+          branch: "auto/update-ssh-dependencies"
           delete-branch: true
 
       - name: Summary
         run: |
-          echo "### SSH Dependencies Update" >> $GITHUB_STEP_SUMMARY
-          echo "Action: \`${{ inputs.action }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "Target Branch: \`${{ github.event.inputs.branch || 'main' }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "Changed: \`${{ steps.update_env.outputs.changed }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "#### Updated versions.env" >> $GITHUB_STEP_SUMMARY
-          echo '```env' >> $GITHUB_STEP_SUMMARY
-          cat versions.env >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "### SSH Dependencies Update" >> "$GITHUB_STEP_SUMMARY"
+          echo "Trigger: \`${{ github.event_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "#### Resolved tags" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.tags.outputs.resolved }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "Changed: \`${{ steps.update.outputs.changed }}\`" >> "$GITHUB_STEP_SUMMARY"

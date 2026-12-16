@@ -51,6 +51,7 @@ update_var() {
   new_value="$2"
   if [ -n "$new_value" ]; then
     # Replace the variable line in versions.env
+    cp -p "$ENV_FILE" "$ENV_FILE.tmp"
     awk -v var="$var_name" -v val="$new_value" '
       $0 ~ "^" var "=" { print var "=" val; next }
       { print }
