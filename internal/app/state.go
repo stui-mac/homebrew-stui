@@ -39,8 +39,17 @@ type ServerSession struct {
 	SFTPClient    *client.Client
 	SFTPView      sftpview.Model
 	Shell         *shellrunner.EmbeddedShell
-	HasSFTP       bool
-	LastScreen    Screen
+	// Tmux is the embedded tmux client (separate from Shell so both stay
+	// alive as their own tabs). Nil until the user opens the tmux tab.
+	Tmux          *shellrunner.EmbeddedShell
+	TmuxSupported bool
+	// TmuxSessions caches the remote tmux session names for the tab's
+	// session-switcher row; TmuxCurrent tracks which one the attached client
+	// is showing.
+	TmuxSessions []string
+	TmuxCurrent  string
+	HasSFTP      bool
+	LastScreen   Screen
 }
 
 // ScreenTabType specifies the type of screen or action represented by a tab.
@@ -52,6 +61,7 @@ const (
 	TabTypeSSHSession
 	TabTypeSSHShell
 	TabTypeSFTP
+	TabTypeTmux
 )
 
 // ScreenTab represents an individual navigable tab across servers and screens.

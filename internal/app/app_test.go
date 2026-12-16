@@ -668,6 +668,331 @@ func TestAppModel_TabsWhenNotConnected(t *testing.T) {
 	}
 }
 
+func TestAppModel_TmuxTabAvailability(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	cfg := AppConfig{ConfigPath: cfgPath}
+
+	app, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() {
+		_ = app.Shutdown()
+	}()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+
+	// Before the probe result arrives: no tmux tab (Hosts, Keys, SSH, Shell, SFTP).
+	if tabs := app.Tabs(); len(tabs) != 5 {
+		t.Fatalf("expected 5 tabs before tmux probe result, got %d: %#v", len(tabs), tabs)
+	}
+
+	// Probe reports tmux available: a "prod-server (Tmux)" tab appears.
+	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "prod-server", Available: true})
+	tabs := app.Tabs()
+	if len(tabs) != 6 {
+		t.Fatalf("expected 6 tabs after positive tmux probe, got %d: %#v", len(tabs), tabs)
+	}
+	tmuxTab := tabs[5]
+	if tmuxTab.Type != TabTypeTmux || tmuxTab.Title != "prod-server (Tmux)" || tmuxTab.Host != "prod-server" {
+		t.Fatalf("unexpected tmux tab: %#v", tmuxTab)
+	}
+	if !strings.Contains(app.View(), "6: prod-server (Tmux)") {
+		t.Errorf("expected header to render the tmux tab, got %q", app.View())
+	}
+
+	// The hub panel exposes the [T] tmux action for the probed host.
+	if !strings.Contains(app.View(), "[T] tmux") {
+		t.Errorf("expected session hub to render the [T] tmux action, got %q", app.View())
+	}
+
+	// A negative probe for a (hypothetical) other host leaves the tab set alone.
+	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "staging-server", Available: false})
+	if tabs := app.Tabs(); len(tabs) != 6 {
+		t.Fatalf("expected tab set unchanged by unrelated probe, got %d", len(tabs))
+	}
+}
+
+func TestAppModel_TmuxSessionSwitcher(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app, err := New(AppConfig{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "prod-server", Available: true})
+
+	sess := app.Sessions["prod-server"]
+	if sess == nil {
+		t.Fatal("expected session for prod-server")
+	}
+
+	// Session list arrival populates the switcher and heals the current name.
+	sess.TmuxCurrent = "gone"
+	_, _ = app.Update(shellrunner.TmuxSessionsMsg{Host: "prod-server", Sessions: []string{"stui", "work"}})
+	if len(sess.TmuxSessions) != 2 || sess.TmuxSessions[1] != "work" {
+		t.Fatalf("unexpected session list: %v", sess.TmuxSessions)
+	}
+	if sess.TmuxCurrent != "stui" {
+		t.Fatalf("expected current to heal to first session, got %q", sess.TmuxCurrent)
+	}
+
+	// F7/F9 navigation wraps around the list. The remote command fails (no
+	// live master in tests) but reports the target via Current.
+	sess.TmuxCurrent = "stui"
+	if cmd := app.tmuxSwitchBy(sess, -1); cmd == nil {
+		t.Fatal("expected switch cmd for prev")
+	} else if res, ok := cmd().(shellrunner.TmuxActionResultMsg); !ok || res.Current != "work" {
+		t.Fatalf("expected prev to wrap to 'work', got %#v", cmd())
+	}
+	if cmd := app.tmuxSwitchBy(sess, 1); cmd == nil {
+		t.Fatal("expected switch cmd for next")
+	} else if res := cmd().(shellrunner.TmuxActionResultMsg); res.Current != "work" {
+		t.Fatalf("expected next to reach 'work', got %q", res.Current)
+	}
+
+	// A single-session list offers no navigation.
+	sess.TmuxSessions = []string{"stui"}
+	if cmd := app.tmuxSwitchBy(sess, 1); cmd != nil {
+		t.Fatalf("expected nil cmd with only one session, got %#v", cmd())
+	}
+
+	// Action results update the tracked current session.
+	sess.TmuxSessions = []string{"stui", "work"}
+	_, _ = app.Update(shellrunner.TmuxActionResultMsg{Host: "prod-server", Current: "work"})
+	if sess.TmuxCurrent != "work" {
+		t.Fatalf("expected current 'work' after action result, got %q", sess.TmuxCurrent)
+	}
+}
+
+func TestAppModel_TmuxNameDialog(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app, err := New(AppConfig{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+	sess := app.Sessions["prod-server"]
+
+	_ = app.openTmuxNameDialog("")
+	if !app.tmuxDialog {
+		t.Fatal("expected tmux name dialog to open")
+	}
+
+	// Invalid names keep the dialog open.
+	app.tmuxInput.SetValue("bad.name")
+	if _, ok := app.submitTmuxNameDialog(sess); ok {
+		t.Fatal("expected invalid name to be rejected")
+	}
+	if !app.tmuxDialog {
+		t.Fatal("expected dialog to stay open on invalid name")
+	}
+
+	// Valid name closes the dialog and kicks off creation.
+	app.tmuxInput.SetValue("work")
+	cmd, ok := app.submitTmuxNameDialog(sess)
+	if !ok {
+		t.Fatal("expected valid name to be accepted")
+	}
+	if app.tmuxDialog {
+		t.Fatal("expected dialog to close after submit")
+	}
+	if cmd == nil {
+		t.Fatal("expected creation cmd after submit")
+	}
+	if res := cmd().(shellrunner.TmuxActionResultMsg); res.Current != "work" {
+		t.Fatalf("expected creation cmd to target 'work', got %q", res.Current)
+	}
+
+	// Esc closes without action.
+	_ = app.openTmuxNameDialog("")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.tmuxDialog {
+		t.Fatal("expected esc to close the dialog")
+	}
+}
+
+func TestAppModel_TmuxRenameDialog(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app, err := New(AppConfig{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+	sess := app.Sessions["prod-server"]
+
+	// Rename mode pre-fills the input with the current session name.
+	_ = app.openTmuxNameDialog("stui")
+	if !app.tmuxDialog || app.tmuxRenameTarget != "stui" {
+		t.Fatalf("expected rename dialog for 'stui', got open=%v target=%q", app.tmuxDialog, app.tmuxRenameTarget)
+	}
+	if app.tmuxInput.Value() != "stui" {
+		t.Fatalf("expected input pre-filled with 'stui', got %q", app.tmuxInput.Value())
+	}
+
+	// Submitting the unchanged name is a no-op (no remote command).
+	app.tmuxInput.SetValue("stui")
+	if cmd, ok := app.submitTmuxNameDialog(sess); !ok || cmd != nil {
+		t.Fatalf("expected no-op for unchanged name, got cmd=%v ok=%v", cmd, ok)
+	}
+
+	// A new name triggers a rename whose result carries the new current name.
+	_ = app.openTmuxNameDialog("stui")
+	app.tmuxInput.SetValue("renamed")
+	cmd, ok := app.submitTmuxNameDialog(sess)
+	if !ok {
+		t.Fatal("expected rename to be accepted")
+	}
+	if app.tmuxDialog || app.tmuxRenameTarget != "" {
+		t.Fatalf("expected dialog state cleared after submit, got open=%v target=%q", app.tmuxDialog, app.tmuxRenameTarget)
+	}
+	if cmd == nil {
+		t.Fatal("expected rename cmd after submit")
+	}
+	if res := cmd().(shellrunner.TmuxActionResultMsg); res.Current != "renamed" {
+		t.Fatalf("expected rename cmd to report 'renamed', got %q", res.Current)
+	}
+}
+
+func TestAppModel_TmuxSessionListTicker(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app, err := New(AppConfig{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+	sess := app.Sessions["prod-server"]
+
+	// Without a live tmux client the tick refreshes nothing and stops the
+	// ticker.
+	app.tmuxTickerOn = true
+	_, cmd := app.Update(tmuxTickMsg{})
+	if app.tmuxTickerOn {
+		t.Fatal("expected ticker to stop when no tmux client is attached")
+	}
+	if cmd != nil {
+		t.Fatalf("expected no cmd without a live tmux client, got %v", cmd)
+	}
+
+	// With a live tmux client the tick refreshes the list and re-arms.
+	// A zero-value terminal reads as "not exited", which is all the tick
+	// handler and shutdown path check.
+	sess.Tmux = &shellrunner.EmbeddedShell{EmbeddedTerminal: &shellrunner.EmbeddedTerminal{}}
+	app.tmuxTickerOn = true
+	_, cmd = app.Update(tmuxTickMsg{})
+	if !app.tmuxTickerOn {
+		t.Fatal("expected ticker to stay armed while a tmux client is attached")
+	}
+	if cmd == nil {
+		t.Fatal("expected refresh + re-arm cmds with a live tmux client")
+	}
+	sess.Tmux = nil
+}
+
+func TestAppModel_TmuxSessionMenu(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app, err := New(AppConfig{ConfigPath: cfgPath})
+	if err != nil {
+		t.Fatalf("failed to create AppModel: %v", err)
+	}
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+	sess := app.Sessions["prod-server"]
+	sess.TmuxSessions = []string{"stui", "work", "logs"}
+	sess.TmuxCurrent = "stui"
+	// Fabricate a focused tmux tab: a zero-value terminal reads as "not
+	// exited", which is all the key routing checks.
+	sess.Tmux = &shellrunner.EmbeddedShell{EmbeddedTerminal: &shellrunner.EmbeddedTerminal{}}
+	app.ActiveHost = "prod-server"
+	app.ActiveScreen = ScreenSessionHub
+	app.ActiveTabType = TabTypeTmux
+
+	// F5 opens the menu with the attached session highlighted.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyF5})
+	if !app.tmuxMenu {
+		t.Fatal("expected F5 to open the tmux session menu")
+	}
+	if app.tmuxMenuIdx != 0 {
+		t.Fatalf("expected highlight on attached session (idx 0), got %d", app.tmuxMenuIdx)
+	}
+
+	// w/s and arrow keys move the highlight; it wraps at the edges.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	if app.tmuxMenuIdx != 1 {
+		t.Fatalf("expected 's' to move down to idx 1, got %d", app.tmuxMenuIdx)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if app.tmuxMenuIdx != 2 {
+		t.Fatalf("expected down arrow to move to idx 2, got %d", app.tmuxMenuIdx)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if app.tmuxMenuIdx != 0 {
+		t.Fatalf("expected 'd' to wrap to idx 0, got %d", app.tmuxMenuIdx)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+	if app.tmuxMenuIdx != 2 {
+		t.Fatalf("expected 'w' to wrap up to idx 2, got %d", app.tmuxMenuIdx)
+	}
+
+	// Enter attaches the highlighted session and closes the menu.
+	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.tmuxMenu {
+		t.Fatal("expected menu to close on enter")
+	}
+	if cmd == nil {
+		t.Fatal("expected switch cmd on enter")
+	}
+
+	// F5 toggles the menu closed without switching.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyF5})
+	_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyF5})
+	if app.tmuxMenu {
+		t.Fatal("expected F5 to close the menu")
+	}
+
+	// A list refresh shrinking below the highlight clamps the cursor.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyF5})
+	app.tmuxMenuIdx = 2
+	_, _ = app.Update(shellrunner.TmuxSessionsMsg{Host: "prod-server", Sessions: []string{"stui"}})
+	if app.tmuxMenuIdx != 0 {
+		t.Fatalf("expected highlight clamped to idx 0 after shrink, got %d", app.tmuxMenuIdx)
+	}
+	sess.Tmux = nil
+}
+
 func TestAppModel_WindowResize(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{

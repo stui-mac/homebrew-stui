@@ -12,6 +12,14 @@ type OpenShellMsg struct {
 	Session    *master.MasterSession
 }
 
+// OpenTmuxMsg requests attaching to (or creating) the shared tmux session on
+// the active host. Only emitted when the host provides tmux.
+type OpenTmuxMsg struct {
+	Host       string
+	SocketPath string
+	Session    *master.MasterSession
+}
+
 // LaunchSFTPMsg requests launching the dual-pane SFTP file manager for the active host.
 type LaunchSFTPMsg struct {
 	Host       string

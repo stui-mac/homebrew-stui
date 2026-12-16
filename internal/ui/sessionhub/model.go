@@ -20,6 +20,9 @@ type ActionButton int
 const (
 	ButtonShell ActionButton = iota
 	ButtonSFTP
+	// ButtonTmux is only reachable and rendered when the remote host
+	// provides tmux (see Model.TmuxSupported); navigation skips it otherwise.
+	ButtonTmux
 	ButtonDisconnect
 	ButtonBack
 	ButtonCount
@@ -68,6 +71,10 @@ type Model struct {
 	Width         int
 	Height        int
 	StatusMessage string
+	// TmuxSupported reports whether the remote host provides tmux; it gates
+	// the [T] tmux button and hotkey. Updated by the app once the post-connect
+	// probe finishes.
+	TmuxSupported bool
 }
 
 // New creates a new sessionhub Model.
@@ -114,6 +121,30 @@ func (m *Model) SetSize(width, height int) {
 	m.Height = height
 }
 
+// SetTmuxSupported toggles availability of the tmux action (button, hotkey
+// and tab-bar entry are all gated on it).
+func (m *Model) SetTmuxSupported(supported bool) {
+	m.TmuxSupported = supported
+	if !supported && m.ActiveButton == ButtonTmux {
+		m.ActiveButton = ButtonShell
+	}
+}
+
+// stepButton moves the active button by delta positions, skipping actions
+// that are not currently available (tmux on hosts without tmux).
+func (m Model) stepButton(delta int) ActionButton {
+	n := int(ButtonCount)
+	b := int(m.ActiveButton)
+	for i := 0; i < n; i++ {
+		b = (b + delta + n) % n
+		if ActionButton(b) == ButtonTmux && !m.TmuxSupported {
+			continue
+		}
+		return ActionButton(b)
+	}
+	return m.ActiveButton
+}
+
 // Update handles incoming messages for the session hub.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -131,11 +162,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "tab", "right", "l", "j", "down":
-			m.ActiveButton = (m.ActiveButton + 1) % ButtonCount
+			m.ActiveButton = m.stepButton(1)
 			return m, nil
 
 		case "shift+tab", "left", "h", "k", "up":
-			m.ActiveButton = (m.ActiveButton + ButtonCount - 1) % ButtonCount
+			m.ActiveButton = m.stepButton(-1)
 			return m, nil
 
 		case "enter", " ":
@@ -144,6 +175,13 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		case "s", "S":
 			m.ActiveButton = ButtonShell
 			return m, m.triggerButton(ButtonShell)
+
+		case "t", "T":
+			if !m.TmuxSupported {
+				return m, nil
+			}
+			m.ActiveButton = ButtonTmux
+			return m, m.triggerButton(ButtonTmux)
 
 		case "f", "F":
 			m.ActiveButton = ButtonSFTP
@@ -185,6 +223,18 @@ func (m Model) triggerButton(btn ActionButton) tea.Cmd {
 	case ButtonSFTP:
 		return func() tea.Msg {
 			return LaunchSFTPMsg{
+				Host:       m.Host.Alias,
+				SocketPath: sockPath,
+				Session:    m.Session,
+			}
+		}
+
+	case ButtonTmux:
+		if !m.TmuxSupported {
+			return nil
+		}
+		return func() tea.Msg {
+			return OpenTmuxMsg{
 				Host:       m.Host.Alias,
 				SocketPath: sockPath,
 				Session:    m.Session,
@@ -278,26 +328,43 @@ func (m Model) View() string {
 	b.WriteString("\n")
 
 	// Action buttons
-	btnShell := m.renderButton(ButtonShell, "[S] Shell", theme.ColorGreen)
-	btnSFTP := m.renderButton(ButtonSFTP, "[F] SFTP", theme.ColorBlue)
-	btnDisconnect := m.renderButton(ButtonDisconnect, "[D] Disconnect", theme.ColorRed)
-	btnBack := m.renderButton(ButtonBack, "[B] Hosts", theme.ColorMuted)
+	buttons := []string{
+		m.renderButton(ButtonShell, "[S] Shell", theme.ColorGreen),
+		m.renderButton(ButtonSFTP, "[F] SFTP", theme.ColorBlue),
+	}
+	if m.TmuxSupported {
+		buttons = append(buttons, m.renderButton(ButtonTmux, "[T] tmux", theme.ColorYellow))
+	}
+	buttons = append(buttons,
+		m.renderButton(ButtonDisconnect, "[D] Disconnect", theme.ColorRed),
+		m.renderButton(ButtonBack, "[B] Hosts", theme.ColorMuted),
+	)
 
 	var buttonsBlock string
 	if m.Width >= 90 {
-		buttonsBlock = lipgloss.JoinHorizontal(lipgloss.Top, btnShell, btnSFTP, btnDisconnect, btnBack)
+		buttonsBlock = lipgloss.JoinHorizontal(lipgloss.Top, buttons...)
 	} else if m.Width >= 50 {
-		row1 := lipgloss.JoinHorizontal(lipgloss.Top, btnShell, btnSFTP)
-		row2 := lipgloss.JoinHorizontal(lipgloss.Top, btnDisconnect, btnBack)
-		buttonsBlock = lipgloss.JoinVertical(lipgloss.Left, row1, row2)
+		var rows []string
+		for i := 0; i < len(buttons); i += 2 {
+			end := i + 2
+			if end > len(buttons) {
+				end = len(buttons)
+			}
+			rows = append(rows, lipgloss.JoinHorizontal(lipgloss.Top, buttons[i:end]...))
+		}
+		buttonsBlock = lipgloss.JoinVertical(lipgloss.Left, rows...)
 	} else {
-		buttonsBlock = lipgloss.JoinVertical(lipgloss.Left, btnShell, btnSFTP, btnDisconnect, btnBack)
+		buttonsBlock = lipgloss.JoinVertical(lipgloss.Left, buttons...)
 	}
 	b.WriteString(buttonsBlock)
 	b.WriteString("\n\n")
 
 	// Instructions / Hints
-	b.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).MaxWidth(m.Width).Render("Use [Tab/Shift+Tab] or [←/→] to select actions, [Enter] or hotkeys [S/F/D/B] to execute."))
+	hotkeys := "[S/F/D/B]"
+	if m.TmuxSupported {
+		hotkeys = "[S/F/T/D/B]"
+	}
+	b.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).MaxWidth(m.Width).Render("Use [Tab/Shift+Tab] or [←/→] to select actions, [Enter] or hotkeys " + hotkeys + " to execute."))
 
 	return b.String()
 }

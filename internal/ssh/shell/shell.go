@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -61,7 +62,12 @@ type Config struct {
 	// e.g. from the host's `SetEnv TERM=<type>` SSH config directive. When
 	// empty, the ambient TERM is inherited (falling back to DefaultTerm);
 	// non-empty values are validated via ResolveTerm.
-	Term       string
+	Term string
+	// RequestTTY forces allocation of a remote pseudo-terminal (ssh -t).
+	// Required when CustomArgs runs a terminal application (tmux, top, ...)
+	// over the multiplexed connection: ssh only allocates a remote PTY
+	// automatically for interactive shells, never for remote commands.
+	RequestTTY bool
 	CustomArgs []string
 	ExtraEnv   []string
 	Stdin      *os.File
@@ -85,6 +91,13 @@ func BuildShellCmd(bundlePath, socketPath, host string, customArgs []string) *ex
 
 // BuildShellCmdWithConfig creates and configures an *exec.Cmd using the provided Config struct.
 func BuildShellCmdWithConfig(cfg Config) (*exec.Cmd, error) {
+	return buildShellCmdContext(context.Background(), cfg)
+}
+
+// buildShellCmdContext is BuildShellCmdWithConfig bound to a context. With a
+// cancellable context the ssh process is killed when the context ends; with
+// context.Background() behaviour matches BuildShellCmdWithConfig exactly.
+func buildShellCmdContext(ctx context.Context, cfg Config) (*exec.Cmd, error) {
 	sshBinary := cfg.SSHBinary
 	skHelper := cfg.SKHelper
 	var binDir string
@@ -127,7 +140,7 @@ func BuildShellCmdWithConfig(cfg Config) (*exec.Cmd, error) {
 		term = ResolveTerm(cfg.Term)
 	}
 	log.Printf("[shell] Building shell command for host %q (binary=%s, socket=%s, term=%s, args=%v)", cfg.Host, sshBinary, cfg.SocketPath, ResolveTerm(term), args)
-	cmd := exec.Command(sshBinary, args...)
+	cmd := exec.CommandContext(ctx, sshBinary, args...)
 
 	// Build environment variables with SSH_SK_HELPER, TERM, and prepended PATH
 	cmd.Env = buildShellEnv(skHelper, binDir, term, cfg.ExtraEnv...)
@@ -178,6 +191,12 @@ func BuildShellArgsWithConfig(cfg Config) []string {
 		"-o", "ControlMaster=no",
 		"-o", "BatchMode=yes",
 	)
+
+	// -t must precede the host argument; everything after the host is the
+	// remote command.
+	if cfg.RequestTTY {
+		args = append(args, "-t")
+	}
 
 	if cfg.Host != "" {
 		args = append(args, cfg.Host)

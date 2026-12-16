@@ -278,7 +278,7 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.ActivePane().SelectAll()
 		return m, nil
 
-	case "enter", "l":
+	case "enter":
 		cur := m.ActivePane().CurrentItem()
 		if cur == nil {
 			return m, nil
@@ -370,7 +370,8 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			return OpenShellFromSFTPMsg{Host: m.host}
 		}
 
-	case "f5", "ctrl+r":
+	case "l":
+		// Refresh (ls) both panes
 		return m, tea.Batch(
 			m.loadDirCmd(PaneLocal, m.localPane.CurrentPath),
 			m.loadDirCmd(PaneRemote, m.remotePane.CurrentPath),

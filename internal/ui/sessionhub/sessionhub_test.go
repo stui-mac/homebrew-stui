@@ -104,6 +104,51 @@ func TestSessionHub_DashboardView(t *testing.T) {
 	}
 }
 
+func TestSessionHub_TmuxSupport(t *testing.T) {
+	host := sshconfig.HostEntry{Alias: "app-server"}
+	m := New(host, nil, 80, 24)
+
+	// Without tmux support: no [T] button, hotkey is inert, navigation skips it.
+	if strings.Contains(m.View(), "[T] tmux") {
+		t.Errorf("expected no tmux button when tmux is unsupported, got %q", m.View())
+	}
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if cmd != nil {
+		t.Fatalf("expected nil cmd for 't' hotkey when tmux unsupported, got %#v", cmd())
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // Shell -> SFTP
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.ActiveButton != ButtonDisconnect {
+		t.Fatalf("expected navigation to skip tmux button (Shell -> SFTP -> Disconnect), got %d", m.ActiveButton)
+	}
+
+	// With tmux support: button renders, hotkey fires OpenTmuxMsg, navigation
+	// includes the tmux button.
+	m.SetTmuxSupported(true)
+	if !strings.Contains(m.View(), "[T] tmux") {
+		t.Errorf("expected tmux button when tmux is supported, got %q", m.View())
+	}
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if cmd == nil {
+		t.Fatal("expected non-nil cmd for 't' hotkey when tmux supported")
+	}
+	if tmuxMsg, ok := cmd().(OpenTmuxMsg); !ok || tmuxMsg.Host != "app-server" {
+		t.Fatalf("expected OpenTmuxMsg for app-server, got %#v", tmuxMsg)
+	}
+
+	m.ActiveButton = ButtonSFTP
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.ActiveButton != ButtonTmux {
+		t.Fatalf("expected navigation to include tmux button (SFTP -> Tmux), got %d", m.ActiveButton)
+	}
+
+	// Revoking support while the tmux button is focused moves focus to Shell.
+	m.SetTmuxSupported(false)
+	if m.ActiveButton != ButtonShell {
+		t.Fatalf("expected focus to fall back to Shell when tmux support is revoked, got %d", m.ActiveButton)
+	}
+}
+
 func TestSessionHub_WindowResize(t *testing.T) {
 	host := sshconfig.HostEntry{Alias: "app-server"}
 	m := New(host, nil, 80, 24)

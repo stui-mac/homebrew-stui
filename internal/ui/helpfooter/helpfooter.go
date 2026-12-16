@@ -21,6 +21,7 @@ const (
 	ScreenSessionHub
 	ScreenSFTP
 	ScreenShell
+	ScreenTmux
 )
 
 // KeyMap defines the keybindings for different screen states.
@@ -54,6 +55,7 @@ type KeyMap struct {
 	// SessionHub
 	OpenShell  key.Binding
 	LaunchSFTP key.Binding
+	OpenTmux   key.Binding
 	Disconnect key.Binding
 	BackToList key.Binding
 	NextAction key.Binding
@@ -61,6 +63,14 @@ type KeyMap struct {
 
 	// Shell (embedded terminal)
 	Detach key.Binding
+
+	// Tmux (embedded terminal with session switcher)
+	TmuxMenu   key.Binding
+	TmuxRename key.Binding
+	TmuxPrev   key.Binding
+	TmuxNext   key.Binding
+	TmuxClose  key.Binding
+	TmuxNew    key.Binding
 
 	// SFTP
 	SwitchPane key.Binding
@@ -72,6 +82,9 @@ type KeyMap struct {
 	SFTPDelete key.Binding
 	SFTPChmod  key.Binding
 	SFTPClose  key.Binding
+
+	// SFTP refresh (re-list both panes)
+	SFTPRefresh key.Binding
 }
 
 // DefaultKeyMap returns the standard key bindings.
@@ -101,12 +114,20 @@ func DefaultKeyMap() KeyMap {
 
 		OpenShell:  key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "shell")),
 		LaunchSFTP: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "sftp")),
+		OpenTmux:   key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "tmux")),
 		Disconnect: key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect")),
 		BackToList: key.NewBinding(key.WithKeys("b", "esc", "q"), key.WithHelp("b/q/esc", "hosts")),
 		NextAction: key.NewBinding(key.WithKeys("tab", "left", "right"), key.WithHelp("tab/←/→", "navigate")),
 		SelectBtn:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")),
 
 		Detach: key.NewBinding(key.WithKeys("f12"), key.WithHelp("f12", "detach shell")),
+
+		TmuxMenu:   key.NewBinding(key.WithKeys("f5"), key.WithHelp("f5", "browse sessions")),
+		TmuxRename: key.NewBinding(key.WithKeys("f6"), key.WithHelp("f6", "rename session")),
+		TmuxPrev:   key.NewBinding(key.WithKeys("f7"), key.WithHelp("f7", "prev session")),
+		TmuxNew:    key.NewBinding(key.WithKeys("f8"), key.WithHelp("f8", "new session")),
+		TmuxNext:   key.NewBinding(key.WithKeys("f9"), key.WithHelp("f9", "next session")),
+		TmuxClose:  key.NewBinding(key.WithKeys("f10"), key.WithHelp("f10", "close session")),
 
 		SwitchPane: key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch pane")),
 		SFTPMark:   key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "mark")),
@@ -117,6 +138,8 @@ func DefaultKeyMap() KeyMap {
 		SFTPDelete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
 		SFTPChmod:  key.NewBinding(key.WithKeys("c", "m"), key.WithHelp("c/m", "chmod")),
 		SFTPClose:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
+
+		SFTPRefresh: key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "refresh (ls)")),
 	}
 }
 
@@ -127,6 +150,9 @@ type Model struct {
 	activeState ScreenState
 	width       int
 	showAll     bool
+	// tmuxSupported gates the "t tmux" binding in the session hub help; the
+	// app sets it from the active session's remote tmux probe result.
+	tmuxSupported bool
 }
 
 // New creates a new HelpFooter model.
@@ -156,6 +182,11 @@ func New(width int) Model {
 // SetState updates active screen state.
 func (m *Model) SetState(s ScreenState) {
 	m.activeState = s
+}
+
+// SetTmuxSupported toggles the tmux binding in the session hub help.
+func (m *Model) SetTmuxSupported(supported bool) {
+	m.tmuxSupported = supported
 }
 
 // SetWidth updates width.
@@ -193,13 +224,21 @@ func (m Model) ShortHelp() []key.Binding {
 	case ScreenConnecting:
 		return []key.Binding{m.keys.CancelConnect}
 	case ScreenSessionHub:
-		return []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help}
+		bindings := []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP}
+		if m.tmuxSupported {
+			bindings = append(bindings, m.keys.OpenTmux)
+		}
+		return append(bindings, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help)
 	case ScreenSFTP:
-		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
+		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
 		return []key.Binding{m.keys.Detach}
+	case ScreenTmux:
+		// Same forwarding caveat as ScreenShell; F5-F10 and F12 are
+		// intercepted by the app before bytes reach the PTY.
+		return []key.Binding{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose, m.keys.Detach}
 	default:
 		return []key.Binding{m.keys.Help, m.keys.Quit}
 	}
@@ -297,17 +336,27 @@ func (m Model) FullHelp() [][]key.Binding {
 			{m.keys.CancelConnect},
 		}
 	case ScreenSessionHub:
+		row := []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP}
+		if m.tmuxSupported {
+			row = append(row, m.keys.OpenTmux)
+		}
+		row = append(row, m.keys.Disconnect)
 		return [][]key.Binding{
-			{m.keys.OpenShell, m.keys.LaunchSFTP, m.keys.Disconnect},
+			row,
 			{m.keys.BackToList, m.keys.NextAction, m.keys.SelectBtn, m.keys.Help},
 		}
 	case ScreenSFTP:
 		return [][]key.Binding{
-			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown},
+			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh},
 			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose},
 		}
 	case ScreenShell:
 		return [][]key.Binding{
+			{m.keys.Detach},
+		}
+	case ScreenTmux:
+		return [][]key.Binding{
+			{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose},
 			{m.keys.Detach},
 		}
 	default:

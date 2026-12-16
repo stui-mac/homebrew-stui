@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/creack/pty"
@@ -73,6 +74,24 @@ type AppModel struct {
 	connectCancels map[string]context.CancelFunc
 
 	connectingHost string
+
+	// tmuxDialog is true while the tmux session name prompt is open; tmuxInput
+	// collects the name. tmuxRenameTarget is empty when the dialog creates a
+	// new session (F8) and names the session being renamed otherwise (F6).
+	// While open, all keys go to the input instead of the embedded terminal.
+	tmuxDialog       bool
+	tmuxInput        textinput.Model
+	tmuxRenameTarget string
+
+	// tmuxMenu is true while the centered tmux session menu (F5) is open;
+	// tmuxMenuIdx is the highlighted entry. While open, navigation keys move
+	// the highlight instead of reaching the embedded terminal.
+	tmuxMenu    bool
+	tmuxMenuIdx int
+
+	// tmuxTickerOn is true while the periodic tmux session list refresh
+	// (one tick per minute) is scheduled.
+	tmuxTickerOn bool
 
 	mu       sync.Mutex
 	shutdown bool
@@ -286,11 +305,33 @@ func (m *AppModel) listenTerminalEvents(term *shellrunner.EmbeddedTerminal) tea.
 // shellActive reports whether an embedded shell is focused and should receive
 // all keyboard input.
 func (m *AppModel) shellActive() bool {
-	if m.ActiveScreen != ScreenSessionHub || m.ActiveTabType != TabTypeSSHShell {
-		return false
+	_, _, ok := m.activeEmbeddedShell()
+	return ok
+}
+
+// activeEmbeddedShell returns the session and embedded terminal currently
+// focused for raw keyboard forwarding: the plain shell on the shell tab, the
+// tmux client on the tmux tab. ok is false when no live terminal is focused.
+func (m *AppModel) activeEmbeddedShell() (sess *ServerSession, sh *shellrunner.EmbeddedShell, ok bool) {
+	if m.ActiveScreen != ScreenSessionHub {
+		return nil, nil, false
 	}
-	sess, ok := m.Sessions[m.ActiveHost]
-	return ok && sess != nil && sess.Shell != nil && !sess.Shell.Exited()
+	sess, found := m.Sessions[m.ActiveHost]
+	if !found || sess == nil {
+		return nil, nil, false
+	}
+	switch m.ActiveTabType {
+	case TabTypeSSHShell:
+		sh = sess.Shell
+	case TabTypeTmux:
+		sh = sess.Tmux
+	default:
+		return nil, nil, false
+	}
+	if sh == nil || sh.Exited() {
+		return nil, nil, false
+	}
+	return sess, sh, true
 }
 
 // openEmbeddedShell starts (or re-focuses) an in-TUI interactive shell for the
@@ -342,6 +383,238 @@ func (m *AppModel) setShellActive(sess *ServerSession) {
 	sess.LastScreen = ScreenSessionHub
 	m.syncActivePointers()
 	m.Footer.SetState(helpfooter.ScreenShell)
+}
+
+// openTmuxShell starts (or re-focuses) an embedded tmux client for the
+// session and switches the UI to the tmux tab. The remote command attaches
+// to the shared stui tmux session, creating it on first connect, so the
+// session survives stui detaches and reconnects.
+func (m *AppModel) openTmuxShell(sess *ServerSession) tea.Cmd {
+	if sess == nil {
+		return nil
+	}
+	if !sess.TmuxSupported {
+		return m.setToast(fmt.Sprintf("tmux is not available on %s", sess.Host.Alias), true, 3*time.Second)
+	}
+
+	if sess.Tmux != nil && !sess.Tmux.Exited() {
+		sess.Tmux.Reattach()
+		m.setTmuxActive(sess)
+		return tea.Batch(
+			m.listenShellCmd(sess.Tmux),
+			shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()),
+			m.ensureTmuxTicker(),
+		)
+	}
+
+	term := shell.ResolveTerm(sess.Host.TerminalType())
+	t, err := shellrunner.BuildEmbeddedTmuxFromSession(sess.MasterSession, m.bundlePath(), term, m.Width, m.tmuxContentHeight())
+	if err != nil {
+		log.Printf("[app] Failed to launch embedded tmux for %q: %v", sess.Host.Alias, err)
+		m.setTmuxActive(sess)
+		m.Footer.SetState(helpfooter.ScreenSessionHub)
+		return m.setToast(fmt.Sprintf("Failed to launch tmux: %v", err), true, 4*time.Second)
+	}
+	sess.Tmux = t
+	// The attach command lands on the shared default session; later switches
+	// are tracked as they happen.
+	sess.TmuxCurrent = shell.TmuxSessionName
+	log.Printf("[app] Embedded tmux client launched for %q", sess.Host.Alias)
+	m.setTmuxActive(sess)
+	return tea.Batch(
+		m.setToast(fmt.Sprintf("✓ tmux attached on %s (F12 to detach)", sess.Host.Alias), false, 3*time.Second),
+		m.listenShellCmd(t),
+		shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()),
+		m.ensureTmuxTicker(),
+	)
+}
+
+// bundlePath returns the resolved OpenSSH bundle root, or "" when stui falls
+// back to the system ssh.
+func (m *AppModel) bundlePath() string {
+	if m.Bundle != nil {
+		return m.Bundle.Root()
+	}
+	return ""
+}
+
+// tmuxContentHeight returns the terminal height for the tmux tab: one row is
+// reserved for the tmux session switcher bar above the embedded terminal.
+func (m *AppModel) tmuxContentHeight() int {
+	h := m.contentHeight() - 1
+	if h < 3 {
+		h = 3
+	}
+	return h
+}
+
+// setTmuxActive focuses the tmux tab for the given session.
+func (m *AppModel) setTmuxActive(sess *ServerSession) {
+	m.ActiveHost = sess.Host.Alias
+	m.ActiveScreen = ScreenSessionHub
+	m.ActiveTabType = TabTypeTmux
+	sess.LastScreen = ScreenSessionHub
+	m.syncActivePointers()
+	m.Footer.SetState(helpfooter.ScreenTmux)
+}
+
+// tmuxSwitchBy moves the attached tmux client delta positions through the
+// cached session list, wrapping around (F7/F9).
+func (m *AppModel) tmuxSwitchBy(sess *ServerSession, delta int) tea.Cmd {
+	if sess == nil || len(sess.TmuxSessions) < 2 {
+		return nil
+	}
+	idx := 0
+	for i, s := range sess.TmuxSessions {
+		if s == sess.TmuxCurrent {
+			idx = i
+			break
+		}
+	}
+	n := len(sess.TmuxSessions)
+	target := sess.TmuxSessions[(idx+delta+n)%n]
+	return shellrunner.SwitchTmuxSession(sess.MasterSession, m.bundlePath(), target)
+}
+
+// tmuxCloseCurrent closes the currently attached tmux session (F10). The
+// client is moved to a fallback session first so the embedded terminal stays
+// alive.
+func (m *AppModel) tmuxCloseCurrent(sess *ServerSession) tea.Cmd {
+	if sess == nil || sess.TmuxCurrent == "" {
+		return nil
+	}
+	return shellrunner.CloseTmuxSession(sess.MasterSession, m.bundlePath(), sess.TmuxCurrent, sess.TmuxSessions)
+}
+
+// validTmuxSessionName reports whether name can be used for a new tmux
+// session: tmux rejects empty names and names containing '.' or ':'.
+func validTmuxSessionName(name string) bool {
+	if name == "" {
+		return false
+	}
+	return !strings.ContainsAny(name, ".:")
+}
+
+// openTmuxNameDialog shows the tmux session name prompt: with an empty
+// renameTarget it creates a new session (F8), otherwise it renames the given
+// session (F6) and pre-fills the input with its current name.
+func (m *AppModel) openTmuxNameDialog(renameTarget string) tea.Cmd {
+	ti := textinput.New()
+	ti.Placeholder = "session name"
+	ti.CharLimit = 64
+	ti.Width = 32
+	if renameTarget != "" {
+		ti.SetValue(renameTarget)
+		ti.CursorEnd()
+	}
+	m.tmuxInput = ti
+	m.tmuxRenameTarget = renameTarget
+	m.tmuxDialog = true
+	return m.tmuxInput.Focus()
+}
+
+// submitTmuxNameDialog validates the entered name and kicks off session
+// creation (or renaming, when the dialog was opened with a target). It
+// returns false (dialog stays open) on invalid input.
+func (m *AppModel) submitTmuxNameDialog(sess *ServerSession) (tea.Cmd, bool) {
+	name := strings.TrimSpace(m.tmuxInput.Value())
+	if !validTmuxSessionName(name) {
+		return m.setToast("Invalid session name (no dots, colons or spaces-only)", true, 3*time.Second), false
+	}
+	renameTarget := m.tmuxRenameTarget
+	m.tmuxDialog = false
+	m.tmuxRenameTarget = ""
+	m.tmuxInput.Blur()
+	if sess == nil {
+		return nil, true
+	}
+	if renameTarget != "" {
+		if name == renameTarget {
+			return nil, true // unchanged name: nothing to do
+		}
+		return shellrunner.RenameTmuxSession(sess.MasterSession, m.bundlePath(), renameTarget, name), true
+	}
+	return shellrunner.CreateTmuxSession(sess.MasterSession, m.bundlePath(), name), true
+}
+
+func (m *AppModel) closeTmuxNameDialog() {
+	m.tmuxDialog = false
+	m.tmuxRenameTarget = ""
+	m.tmuxInput.Blur()
+}
+
+// tmuxMenuNames returns the session names shown in the F5 menu, falling back
+// to the attached session when the list has not loaded yet.
+func tmuxMenuNames(sess *ServerSession) []string {
+	if sess == nil {
+		return nil
+	}
+	if len(sess.TmuxSessions) == 0 {
+		if sess.TmuxCurrent != "" {
+			return []string{sess.TmuxCurrent}
+		}
+		return nil
+	}
+	return sess.TmuxSessions
+}
+
+// openTmuxMenu shows the centered session picker (F5), highlighting the
+// attached session and refreshing the list so it is current.
+func (m *AppModel) openTmuxMenu(sess *ServerSession) tea.Cmd {
+	m.tmuxMenu = true
+	m.tmuxMenuIdx = 0
+	for i, name := range tmuxMenuNames(sess) {
+		if name == sess.TmuxCurrent {
+			m.tmuxMenuIdx = i
+			break
+		}
+	}
+	if sess == nil {
+		return nil
+	}
+	return shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath())
+}
+
+// tmuxMenuMove moves the menu highlight by delta, wrapping around the list.
+func (m *AppModel) tmuxMenuMove(sess *ServerSession, delta int) {
+	n := len(tmuxMenuNames(sess))
+	if n == 0 {
+		return
+	}
+	m.tmuxMenuIdx = (m.tmuxMenuIdx + delta + n) % n
+}
+
+// tmuxMenuSelection returns the highlighted session name, or "" when the
+// menu is empty.
+func (m *AppModel) tmuxMenuSelection(sess *ServerSession) string {
+	names := tmuxMenuNames(sess)
+	if len(names) == 0 || m.tmuxMenuIdx >= len(names) {
+		return ""
+	}
+	return names[m.tmuxMenuIdx]
+}
+
+// tmuxRefreshInterval is how often the remote tmux session list is refreshed
+// while a tmux client is attached.
+const tmuxRefreshInterval = time.Minute
+
+// tmuxTickMsg triggers the periodic tmux session list refresh.
+type tmuxTickMsg time.Time
+
+func (m *AppModel) tmuxTickCmd() tea.Cmd {
+	return tea.Tick(tmuxRefreshInterval, func(t time.Time) tea.Msg {
+		return tmuxTickMsg(t)
+	})
+}
+
+// ensureTmuxTicker starts the minute-interval session list refresh if it is
+// not already scheduled.
+func (m *AppModel) ensureTmuxTicker() tea.Cmd {
+	if m.tmuxTickerOn {
+		return nil
+	}
+	m.tmuxTickerOn = true
+	return m.tmuxTickCmd()
 }
 
 func (m *AppModel) syncActivePointers() {
@@ -422,6 +695,19 @@ func (m *AppModel) Tabs() []ScreenTab {
 			IsActive: m.ActiveScreen == ScreenSFTP && m.ActiveHost == alias,
 		})
 		idx++
+
+		// Tmux Tab (only when the post-connect probe found tmux on the host)
+		if sess.TmuxSupported {
+			tabs = append(tabs, ScreenTab{
+				Index:    idx,
+				Type:     TabTypeTmux,
+				Host:     alias,
+				Screen:   ScreenSessionHub,
+				Title:    fmt.Sprintf("%s (Tmux)", alias),
+				IsActive: m.ActiveScreen == ScreenSessionHub && m.ActiveHost == alias && m.ActiveTabType == TabTypeTmux,
+			})
+			idx++
+		}
 	}
 
 	return tabs
@@ -461,6 +747,13 @@ func (m *AppModel) SwitchToTab(tab ScreenTab) tea.Cmd {
 			return nil
 		}
 		return m.openEmbeddedShell(sess)
+
+	case TabTypeTmux:
+		sess, ok := m.Sessions[tab.Host]
+		if !ok || sess == nil {
+			return nil
+		}
+		return m.openTmuxShell(sess)
 
 	case TabTypeSFTP:
 		sess, ok := m.Sessions[tab.Host]
@@ -522,10 +815,17 @@ func (m *AppModel) PrevTab() tea.Cmd {
 }
 
 func (m *AppModel) removeSession(hostAlias string) {
-	if sess, ok := m.Sessions[hostAlias]; ok && sess.Shell != nil {
-		log.Printf("[app] Closing embedded shell for host %q during session removal", hostAlias)
-		sess.Shell.Close()
-		sess.Shell = nil
+	if sess, ok := m.Sessions[hostAlias]; ok {
+		if sess.Shell != nil {
+			log.Printf("[app] Closing embedded shell for host %q during session removal", hostAlias)
+			sess.Shell.Close()
+			sess.Shell = nil
+		}
+		if sess.Tmux != nil {
+			log.Printf("[app] Closing embedded tmux client for host %q during session removal", hostAlias)
+			sess.Tmux.Close()
+			sess.Tmux = nil
+		}
 	}
 	delete(m.Sessions, hostAlias)
 	var newOrder []string
@@ -614,8 +914,17 @@ func (m *AppModel) syncFooterState() {
 	case ScreenConnecting:
 		m.Footer.SetState(helpfooter.ScreenConnecting)
 	case ScreenSessionHub:
+		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
+			m.Footer.SetTmuxSupported(sess.TmuxSupported)
+		} else {
+			m.Footer.SetTmuxSupported(false)
+		}
 		if m.shellActive() {
-			m.Footer.SetState(helpfooter.ScreenShell)
+			if m.ActiveTabType == TabTypeTmux {
+				m.Footer.SetState(helpfooter.ScreenTmux)
+			} else {
+				m.Footer.SetState(helpfooter.ScreenShell)
+			}
 			return
 		}
 		m.Footer.SetState(helpfooter.ScreenSessionHub)
@@ -648,6 +957,14 @@ func (m *AppModel) updateLayoutSizes() {
 		sess.SFTPView, _ = sess.SFTPView.Update(tea.WindowSizeMsg{Width: m.Width, Height: contentH})
 		if sess.Shell != nil && !sess.Shell.Exited() {
 			sess.Shell.Resize(m.Width, contentH)
+		}
+		if sess.Tmux != nil && !sess.Tmux.Exited() {
+			// The tmux tab reserves one row for the session switcher bar.
+			tmuxH := contentH - 1
+			if tmuxH < 3 {
+				tmuxH = 3
+			}
+			sess.Tmux.Resize(m.Width, tmuxH)
 		}
 	}
 }
@@ -922,6 +1239,13 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Connected to %s", hostAlias), false, 3*time.Second))
 			if session != nil {
 				cmds = append(cmds, m.listenSessionStateCmd(session))
+				// Probe the host for tmux in the background; the result gates
+				// the tmux tab and the hub's [T] action.
+				bundlePath := ""
+				if m.Bundle != nil {
+					bundlePath = m.Bundle.Root()
+				}
+				cmds = append(cmds, shellrunner.DetectTmux(session, bundlePath))
 			}
 		} else if msg.Update.State == master.StateLost || msg.Update.State == master.StateDisconnected {
 			m.HostList.SetHostState(hostAlias, sshconfig.StateDisconnected)
@@ -1210,16 +1534,98 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case sessionhub.OpenTmuxMsg:
+		log.Printf("[app] Opening embedded tmux for host %q (socket=%s)", msg.Host, msg.SocketPath)
+		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+			return m, m.openTmuxShell(sess)
+		}
+		return m, nil
+
+	case tmuxTickMsg:
+		// Periodic refresh of the remote tmux session list. The ticker stops
+		// itself once no session has a live tmux client anymore; opening a
+		// tmux tab re-arms it via ensureTmuxTicker.
+		active := false
+		for _, sess := range m.Sessions {
+			if sess != nil && sess.Tmux != nil && !sess.Tmux.Exited() {
+				active = true
+				cmds = append(cmds, shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()))
+			}
+		}
+		if active {
+			cmds = append(cmds, m.tmuxTickCmd())
+		} else {
+			m.tmuxTickerOn = false
+		}
+
+	case shellrunner.TmuxSessionsMsg:
+		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+			if msg.Err != nil {
+				log.Printf("[app] Failed to list tmux sessions on %q: %v", msg.Host, msg.Err)
+				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux session list failed: %v", msg.Err), true, 4*time.Second))
+			} else {
+				sess.TmuxSessions = msg.Sessions
+				// Keep the menu highlight inside a possibly shrunk list.
+				if m.tmuxMenu && m.tmuxMenuIdx >= len(msg.Sessions) && len(msg.Sessions) > 0 {
+					m.tmuxMenuIdx = len(msg.Sessions) - 1
+				}
+				// Self-heal the tracked current session: if it vanished
+				// (closed outside stui), fall back to the first entry.
+				found := false
+				for _, s := range msg.Sessions {
+					if s == sess.TmuxCurrent {
+						found = true
+						break
+					}
+				}
+				if !found && len(msg.Sessions) > 0 {
+					sess.TmuxCurrent = msg.Sessions[0]
+				}
+			}
+		}
+
+	case shellrunner.TmuxActionResultMsg:
+		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+			if msg.Err != nil {
+				log.Printf("[app] tmux action failed on %q: %v", msg.Host, msg.Err)
+				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux: %v", msg.Err), true, 4*time.Second))
+			} else if msg.Current != "" {
+				sess.TmuxCurrent = msg.Current
+			}
+			// Refresh the session row after every action.
+			cmds = append(cmds, shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()))
+		}
+
+	case shellrunner.TmuxAvailableMsg:
+		log.Printf("[app] tmux probe result for host %q: available=%v", msg.Host, msg.Available)
+		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+			sess.TmuxSupported = msg.Available
+			sess.SessionHub.SetTmuxSupported(msg.Available)
+			if m.ActiveHost == msg.Host {
+				m.syncActivePointers()
+				m.syncFooterState()
+			}
+			if msg.Available {
+				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux detected on %s — press T for a persistent session", msg.Host), false, 4*time.Second))
+			}
+		}
+
 	case shellrunner.TerminalOutputMsg:
 		// Terminal content changed; the next View render picks it up.
 		cmds = append(cmds, m.listenTerminalEvents(msg.Term))
 
 	case shellrunner.TerminalExitedMsg:
 		log.Printf("[app] Embedded shell finished for host %q (detached=%v, err=%v)", msg.Host, msg.Detached, msg.Err)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil && sess.Shell == msg.Shell {
-			sess.Shell = nil
+		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+			if sess.Shell == msg.Shell {
+				sess.Shell = nil
+			}
+			if sess.Tmux == msg.Shell {
+				sess.Tmux = nil
+				sess.TmuxSessions = nil
+			}
 		}
-		if m.ActiveHost == msg.Host && m.ActiveTabType == TabTypeSSHShell {
+		if m.ActiveHost == msg.Host && (m.ActiveTabType == TabTypeSSHShell || m.ActiveTabType == TabTypeTmux) {
 			m.ActiveTabType = TabTypeSSHSession
 			m.Footer.SetState(helpfooter.ScreenSessionHub)
 		}
@@ -1408,28 +1814,100 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.KeyMsg:
-		// When an embedded shell is focused, route all keys to the PTY.
-		// F12 detaches the shell (leaving the SSH master connection alive).
-		if m.shellActive() {
+		// While the "new tmux session" name dialog is open it owns all
+		// keyboard input — nothing reaches the embedded terminal or the
+		// global shortcuts.
+		if m.tmuxDialog {
+			switch msg.String() {
+			case "esc":
+				m.closeTmuxNameDialog()
+				return m, nil
+			case "enter":
+				sess := m.Sessions[m.ActiveHost]
+				cmd, _ := m.submitTmuxNameDialog(sess)
+				return m, cmd
+			}
+			var cmd tea.Cmd
+			m.tmuxInput, cmd = m.tmuxInput.Update(msg)
+			return m, cmd
+		}
+
+		// While the tmux session menu (F5) is open, navigation keys move the
+		// highlight and Enter attaches; nothing reaches the embedded terminal.
+		if m.tmuxMenu {
 			sess := m.Sessions[m.ActiveHost]
+			switch msg.String() {
+			case "esc", "q", "f5":
+				m.tmuxMenu = false
+				if sess != nil && sess.Tmux != nil {
+					return m, m.listenShellCmd(sess.Tmux)
+				}
+				return m, nil
+			case "w", "up", "a", "left":
+				m.tmuxMenuMove(sess, -1)
+				return m, nil
+			case "s", "down", "d", "right":
+				m.tmuxMenuMove(sess, 1)
+				return m, nil
+			case "enter":
+				m.tmuxMenu = false
+				if sess == nil {
+					return m, nil
+				}
+				name := m.tmuxMenuSelection(sess)
+				if name == "" || name == sess.TmuxCurrent || sess.Tmux == nil {
+					return m, nil
+				}
+				return m, tea.Batch(
+					shellrunner.SwitchTmuxSession(sess.MasterSession, m.bundlePath(), name),
+					m.listenShellCmd(sess.Tmux),
+				)
+			}
+			return m, nil
+		}
+
+		// When an embedded terminal (shell or tmux) is focused, route all keys
+		// to the PTY. F12 detaches it (leaving the SSH master connection alive).
+		if sess, sh, ok := m.activeEmbeddedShell(); ok {
 			if msg.String() == "f12" {
-				log.Printf("[app] F12 pressed: suspending embedded shell for host %q", m.ActiveHost)
-				sess.Shell.Detach()
+				log.Printf("[app] F12 pressed: suspending embedded terminal for host %q", m.ActiveHost)
+				sh.Detach()
 				// Jump straight to this host's SSH session tab (the one shown
-				// as tab 3 in the header). The shell keeps running in the
-				// background; re-entering the shell tab resumes it.
+				// as tab 3 in the header). The terminal keeps running in the
+				// background; re-entering its tab resumes it.
 				for _, t := range m.Tabs() {
 					if t.Type == TabTypeSSHSession && t.Host == m.ActiveHost {
-						cmd := m.setToast(fmt.Sprintf("Detached from shell on %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
+						cmd := m.setToast(fmt.Sprintf("Detached from %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
 						return m, tea.Batch(cmd, m.SwitchToTab(t))
 					}
 				}
-				return m, m.setToast(fmt.Sprintf("Detached from shell on %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
+				return m, m.setToast(fmt.Sprintf("Detached from %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
+			}
+			// The tmux tab intercepts the session-switcher keys before they
+			// reach the remote tmux client.
+			if m.ActiveTabType == TabTypeTmux {
+				switch msg.String() {
+				case "f5":
+					return m, m.openTmuxMenu(sess)
+				case "f6":
+					if sess.TmuxCurrent != "" {
+						return m, m.openTmuxNameDialog(sess.TmuxCurrent)
+					}
+					return m, nil
+				case "f7":
+					return m, tea.Batch(m.tmuxSwitchBy(sess, -1), m.listenShellCmd(sh))
+				case "f8":
+					return m, m.openTmuxNameDialog("")
+				case "f9":
+					return m, tea.Batch(m.tmuxSwitchBy(sess, 1), m.listenShellCmd(sh))
+				case "f10":
+					return m, tea.Batch(m.tmuxCloseCurrent(sess), m.listenShellCmd(sh))
+				}
 			}
 			if b := shellrunner.KeyToBytes(msg); len(b) > 0 {
-				sess.Shell.WriteInput(b)
+				sh.WriteInput(b)
 			}
-			return m, m.listenShellCmd(sess.Shell)
+			return m, m.listenShellCmd(sh)
 		}
 
 		switch msg.String() {
@@ -1591,9 +2069,21 @@ func (m *AppModel) View() string {
 		b.WriteString(m.Connecting.View())
 	case ScreenSessionHub:
 		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
-			if m.ActiveTabType == TabTypeSSHShell && sess.Shell != nil && !sess.Shell.Exited() {
+			switch {
+			case m.ActiveTabType == TabTypeSSHShell && sess.Shell != nil && !sess.Shell.Exited():
 				b.WriteString(sess.Shell.View())
-			} else {
+			case m.ActiveTabType == TabTypeTmux && sess.Tmux != nil && !sess.Tmux.Exited():
+				switch {
+				case m.tmuxMenu:
+					b.WriteString(m.renderTmuxMenu(sess))
+				case m.tmuxDialog:
+					b.WriteString(m.renderTmuxNameDialog())
+				default:
+					b.WriteString(m.renderTmuxBar(sess))
+					b.WriteString("\n")
+					b.WriteString(sess.Tmux.View())
+				}
+			default:
 				b.WriteString(sess.SessionHub.View())
 			}
 		} else {
@@ -1613,6 +2103,104 @@ func (m *AppModel) View() string {
 	b.WriteString(footer)
 
 	return b.String()
+}
+
+// renderTmuxBar renders the tmux session switcher row shown above the
+// embedded terminal in the tmux tab.
+func (m *AppModel) renderTmuxBar(sess *ServerSession) string {
+	names := sess.TmuxSessions
+	if len(names) == 0 {
+		// List not loaded yet: show the session the client attached to.
+		current := sess.TmuxCurrent
+		if current == "" {
+			current = shell.TmuxSessionName
+		}
+		names = []string{current}
+	}
+	var parts []string
+	for _, name := range names {
+		label := fmt.Sprintf(" %s ", name)
+		if name == sess.TmuxCurrent {
+			parts = append(parts, theme.ActiveActionButtonStyle.Render(label))
+		} else {
+			parts = append(parts, theme.ActionButtonStyle.Render(label))
+		}
+	}
+	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
+	return lipgloss.NewStyle().MaxWidth(m.Width).Render(row)
+}
+
+// renderTmuxMenu renders the centered tmux session picker (F5): a vertical
+// menu of all sessions with the attached one marked, windowed around the
+// highlight when the list is longer than the visible area.
+func (m *AppModel) renderTmuxMenu(sess *ServerSession) string {
+	names := tmuxMenuNames(sess)
+
+	maxVisible := m.contentHeight() - 8
+	if maxVisible < 5 {
+		maxVisible = 5
+	}
+	start := 0
+	if len(names) > maxVisible {
+		start = m.tmuxMenuIdx - maxVisible/2
+		if start < 0 {
+			start = 0
+		}
+		if start > len(names)-maxVisible {
+			start = len(names) - maxVisible
+		}
+	}
+	end := start + maxVisible
+	if end > len(names) {
+		end = len(names)
+	}
+
+	var lines []string
+	for i := start; i < end; i++ {
+		name := names[i]
+		suffix := ""
+		if name == sess.TmuxCurrent {
+			suffix = " (attached)"
+		}
+		if i == m.tmuxMenuIdx {
+			lines = append(lines,
+				lipgloss.NewStyle().Bold(true).Foreground(theme.ColorBlue).Render("▶ "+name)+
+					lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(suffix))
+		} else {
+			lines = append(lines,
+				lipgloss.NewStyle().Foreground(theme.ColorText).Render("  "+name)+
+					lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(suffix))
+		}
+	}
+	if len(lines) == 0 {
+		lines = []string{lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("(no sessions)")}
+	}
+
+	title := lipgloss.NewStyle().Bold(true).Foreground(theme.ColorPrimary).Render("tmux sessions")
+	hint := lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("[W/S or ↑/↓] browse  [Enter] attach  [Esc] close")
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(theme.ColorPrimary).
+		Padding(1, 2).
+		Render(title + "\n\n" + strings.Join(lines, "\n") + "\n\n" + hint)
+	return lipgloss.Place(m.Width, m.contentHeight(), lipgloss.Center, lipgloss.Center, box)
+}
+
+// renderTmuxNameDialog renders the modal prompt for the tmux session name
+// (new session, or rename when a target is set).
+func (m *AppModel) renderTmuxNameDialog() string {
+	title := "New tmux session"
+	if m.tmuxRenameTarget != "" {
+		title = fmt.Sprintf("Rename tmux session %q", m.tmuxRenameTarget)
+	}
+	title = lipgloss.NewStyle().Bold(true).Foreground(theme.ColorPrimary).Render(title)
+	hint := lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("[Enter] confirm  [Esc] cancel")
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(theme.ColorPrimary).
+		Padding(1, 2).
+		Render(title + "\n\n" + m.tmuxInput.View() + "\n\n" + hint)
+	return lipgloss.Place(m.Width, m.contentHeight(), lipgloss.Center, lipgloss.Center, box)
 }
 
 func (m *AppModel) renderHeader() string {
@@ -1666,6 +2254,11 @@ func (m *AppModel) Shutdown() error {
 			log.Printf("[app] Closing embedded shell for %q during shutdown", sess.Host.Alias)
 			sess.Shell.Close()
 			sess.Shell = nil
+		}
+		if sess.Tmux != nil {
+			log.Printf("[app] Closing embedded tmux client for %q during shutdown", sess.Host.Alias)
+			sess.Tmux.Close()
+			sess.Tmux = nil
 		}
 	}
 

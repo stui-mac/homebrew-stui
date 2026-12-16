@@ -68,6 +68,33 @@ func TestBuildShellArgs(t *testing.T) {
 	}
 }
 
+func TestBuildShellArgs_RequestTTY(t *testing.T) {
+	// -t must appear before the host; everything after the host is the
+	// remote command.
+	args := BuildShellArgsWithConfig(Config{
+		SocketPath: "/tmp/stui-501/abc123.sock",
+		Host:       "myhost",
+		RequestTTY: true,
+		CustomArgs: []string{"tmux", "new-session", "-A", "-s", "stui"},
+	})
+	expected := []string{
+		"-S", "/tmp/stui-501/abc123.sock",
+		"-o", "ControlMaster=no",
+		"-o", "BatchMode=yes",
+		"-t",
+		"myhost",
+		"tmux", "new-session", "-A", "-s", "stui",
+	}
+	if len(args) != len(expected) {
+		t.Fatalf("expected %d args, got %d: %v", len(expected), len(args), args)
+	}
+	for i := range args {
+		if args[i] != expected[i] {
+			t.Errorf("arg[%d] = %q; want %q", i, args[i], expected[i])
+		}
+	}
+}
+
 func TestBuildShellEnv(t *testing.T) {
 	skHelper := "/opt/stui/libexec/ssh-sk-helper"
 	env := BuildShellEnv(skHelper, "CUSTOM_VAR=hello")
