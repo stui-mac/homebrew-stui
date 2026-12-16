@@ -42,4 +42,10 @@ jobs:
           STUI_FIDO_HW_TESTS: '0'
           GIT_TERMINAL_PROMPT: '0'
         run: |
-          go test -v -timeout 30m ./...
+          set -eu
+          # Run per-package so the log always shows exactly which package hangs.
+          for pkg in $(go list ./...); do
+            echo "::group::$pkg"
+            go test -v -timeout 10m "$pkg"
+            echo "::endgroup::"
+          done
