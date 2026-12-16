@@ -347,26 +347,34 @@ func TestGetPublicKeyForInsertionAndClipboard(t *testing.T) {
 func TestDiscoverResidentKeys(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// Test discovering resident keys via ssh-keygen -K without type and with explicit key types
-	keys, err := DiscoverResidentKeys(tmpDir, "", "", "")
-	if err == nil {
-		t.Logf("Discovered %d resident keys via ssh-keygen -K: %v", len(keys), keys)
+	// Probing an attached FIDO2 authenticator with ssh-keygen -K is interactive:
+	// it can block on a PIN prompt, which hangs unattended environments (e.g. CI
+	// runners with a security key plugged in). Only run the hardware probing
+	// when explicitly opted in via STUI_FIDO_HW_TESTS=1.
+	if os.Getenv("STUI_FIDO_HW_TESTS") != "1" {
+		t.Log("Skipping hardware FIDO2 probing; set STUI_FIDO_HW_TESTS=1 to enable")
 	} else {
-		t.Logf("ssh-keygen -K result on host without hardware token: %v", err)
-	}
+		// Test discovering resident keys via ssh-keygen -K without type and with explicit key types
+		keys, err := DiscoverResidentKeys(tmpDir, "", "", "")
+		if err == nil {
+			t.Logf("Discovered %d resident keys via ssh-keygen -K: %v", len(keys), keys)
+		} else {
+			t.Logf("ssh-keygen -K result on host without hardware token: %v", err)
+		}
 
-	keysEd, errEd := DiscoverResidentKeys(tmpDir, "", "", "", "ed25519-sk")
-	if errEd == nil {
-		t.Logf("Discovered %d resident keys via ssh-keygen -t ed25519-sk -K: %v", len(keysEd), keysEd)
-	} else {
-		t.Logf("ssh-keygen -t ed25519-sk -K result: %v", errEd)
-	}
+		keysEd, errEd := DiscoverResidentKeys(tmpDir, "", "", "", "ed25519-sk")
+		if errEd == nil {
+			t.Logf("Discovered %d resident keys via ssh-keygen -t ed25519-sk -K: %v", len(keysEd), keysEd)
+		} else {
+			t.Logf("ssh-keygen -t ed25519-sk -K result: %v", errEd)
+		}
 
-	keysEc, errEc := DiscoverResidentKeys(tmpDir, "", "", "", "ecdsa-sk")
-	if errEc == nil {
-		t.Logf("Discovered %d resident keys via ssh-keygen -t ecdsa-sk -K: %v", len(keysEc), keysEc)
-	} else {
-		t.Logf("ssh-keygen -t ecdsa-sk -K result: %v", errEc)
+		keysEc, errEc := DiscoverResidentKeys(tmpDir, "", "", "", "ecdsa-sk")
+		if errEc == nil {
+			t.Logf("Discovered %d resident keys via ssh-keygen -t ecdsa-sk -K: %v", len(keysEc), keysEc)
+		} else {
+			t.Logf("ssh-keygen -t ecdsa-sk -K result: %v", errEc)
+		}
 	}
 
 	// Verify fallback when simulated resident key file is present

@@ -10,14 +10,8 @@ on:
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            arch: arm64
+    name: Build on macOS (arm64)
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,7 +23,8 @@ jobs:
 
       - name: Install build tools (CMake & pkg-config)
         run: |
-          brew install cmake pkg-config
+          command -v cmake >/dev/null || brew install cmake
+          command -v pkg-config >/dev/null || brew install pkg-config
 
       - name: Build isolated OpenSSH bundle
         run: |
@@ -41,5 +36,10 @@ jobs:
           stui_verify
 
       - name: Run Go test suite
+        env:
+          # Hardware FIDO2 probing (ssh-keygen -K) is interactive and would
+          # block on a PIN prompt on a runner with a security key attached.
+          STUI_FIDO_HW_TESTS: '0'
+          GIT_TERMINAL_PROMPT: '0'
         run: |
-          go test -v ./...
+          go test -v -timeout 30m ./...
