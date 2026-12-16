@@ -267,6 +267,56 @@ func TestKeyToBytes(t *testing.T) {
 	}
 }
 
+// TestEmbeddedTerminal_DeviceAttributesReply guards against a deadlock: x/vt
+// answers host queries (tmux sends a DA query on attach) by writing the reply
+// into an io.Pipe that blocks until consumed. The terminal must drain those
+// replies back into the PTY master, or the first query freezes emu.Write —
+// and with it the whole UI, which renders under the same emulator mutex.
+func TestEmbeddedTerminal_DeviceAttributesReply(t *testing.T) {
+	ptmx, pts, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty.Open: %v", err)
+	}
+
+	// The child captures everything it receives on stdin. Raw mode is
+	// required: in canonical mode the line discipline would buffer the
+	// newline-less DA reply instead of delivering it to the reader.
+	out := filepath.Join(t.TempDir(), "reply.bin")
+	cmd := exec.Command("/bin/sh", "-c", "stty raw -echo; cat > \"$1\"", "sh", out)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	_ = pts.Close()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+
+	term := NewAttachedTerminal(ptmx, "test-host", 80, 24)
+	t.Cleanup(term.Close)
+
+	// Feeding a DA query must not block while the reply is drained.
+	done := make(chan struct{})
+	go func() {
+		_, _ = term.emu.Write([]byte("\x1b[c"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("emu.Write blocked on DA query: emulator replies are not drained")
+	}
+
+	// The reply must reach the child process via the PTY master.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, _ := os.ReadFile(out); strings.Contains(string(data), "\x1b[?") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(out)
+	t.Fatalf("child never received a DA reply, got: %q", data)
+}
+
 // TestEmbeddedTerminal_ViewPaddedToWidth guards against the framed terminal
 // view collapsing to the content width: the ultraviolet renderer trims
 // trailing blank cells, so short output (e.g. an SSH password prompt) used to

@@ -83,7 +83,36 @@ func NewAttachedTerminal(ptmx *os.File, host string, cols, rows int) *EmbeddedTe
 	}
 
 	go t.readLoop()
+	go t.replyLoop()
 	return t
+}
+
+// replyLoop drains the replies the emulator generates for host queries
+// (device attributes, in-band resize notifications, ...) and forwards them to
+// the child process via the PTY master. x/vt writes these replies into an
+// io.Pipe that blocks until consumed: without this drain the first query
+// (tmux sends DA on attach) deadlocks emu.Write while it holds the emulator
+// mutex, freezing every subsequent render. The loop exits when the emulator
+// is closed (read loop teardown delivers EOF) or the PTY master goes away.
+func (t *EmbeddedTerminal) replyLoop() {
+	buf := make([]byte, 4*1024)
+	for {
+		n, err := t.emu.Read(buf)
+		if n > 0 {
+			t.mu.Lock()
+			m := t.master
+			t.mu.Unlock()
+			if m == nil {
+				return
+			}
+			if _, werr := m.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // readLoop streams PTY output into the VT emulator and coalesces redraw
@@ -98,7 +127,12 @@ func NewAttachedTerminal(ptmx *os.File, host string, cols, rows int) *EmbeddedTe
 // alive, so the child never sees SIGHUP and Close() deadlocks the teardown.
 // Polling with a stop flag makes Close cooperative and race-free.
 func (t *EmbeddedTerminal) readLoop() {
-	defer t.closeMaster()
+	defer func() {
+		t.closeMaster()
+		// Unblock replyLoop: closing the emulator delivers EOF on its reply
+		// pipe. Rendering is unaffected — only the reply pipe is closed.
+		_ = t.emu.Close()
+	}()
 
 	buf := make([]byte, 32*1024)
 	for {
