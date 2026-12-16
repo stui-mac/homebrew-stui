@@ -18,6 +18,7 @@ import (
 	"stui/internal/bundle"
 	sftpclient "stui/internal/sftp/client"
 	"stui/internal/ssh/master"
+	"stui/internal/ssh/shell"
 	"stui/internal/ssh/socket"
 	"stui/internal/sshconfig"
 	"stui/internal/sshkey"
@@ -310,7 +311,8 @@ func (m *AppModel) openEmbeddedShell(sess *ServerSession) tea.Cmd {
 	if m.Bundle != nil {
 		bundlePath = m.Bundle.Root()
 	}
-	s, err := shellrunner.BuildEmbeddedShellFromSession(sess.MasterSession, bundlePath, m.Width, m.contentHeight())
+	term := shell.ResolveTerm(sess.Host.TerminalType())
+	s, err := shellrunner.BuildEmbeddedShellFromSession(sess.MasterSession, bundlePath, term, m.Width, m.contentHeight())
 	if err != nil {
 		log.Printf("[app] Failed to launch embedded shell for %q: %v", sess.Host.Alias, err)
 		// Stay on the shell tab (it remains navigable); the hub view is shown

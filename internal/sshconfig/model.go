@@ -136,6 +136,19 @@ func (h HostEntry) GetAll(key string) []string {
 	return nil
 }
 
+// TerminalType returns the terminal emulation type configured for this host
+// via `SetEnv TERM=<type>` in the SSH config, or "" when not set.
+func (h HostEntry) TerminalType() string {
+	for _, kv := range h.GetAll("SetEnv") {
+		for _, field := range strings.Fields(kv) {
+			if v, ok := strings.CutPrefix(field, "TERM="); ok {
+				return strings.Trim(v, `"'`)
+			}
+		}
+	}
+	return ""
+}
+
 // ValidationWarning represents a compatibility or lint warning detected in an SSH config.
 type ValidationWarning struct {
 	File      string `json:"file,omitempty"`

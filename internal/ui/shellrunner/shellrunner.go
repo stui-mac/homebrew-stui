@@ -53,7 +53,7 @@ func LaunchShellFromSession(session *master.MasterSession, bundlePath string, cu
 		}
 	}
 
-	cfg := sessionShellConfig(session, bundlePath)
+	cfg := sessionShellConfig(session, bundlePath, "")
 	cfg.CustomArgs = customArgs
 
 	cmd, err := shell.BuildShellCmdWithConfig(cfg)

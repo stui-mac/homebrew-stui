@@ -384,11 +384,13 @@ type EmbeddedShell struct {
 }
 
 // sessionShellConfig assembles a shell.Config from an active MasterSession.
-func sessionShellConfig(session *master.MasterSession, bundlePath string) shell.Config {
+// term is the terminal emulation type for the session ("" keeps the ambient TERM).
+func sessionShellConfig(session *master.MasterSession, bundlePath, term string) shell.Config {
 	cfg := shell.Config{
 		BundlePath: bundlePath,
 		SocketPath: session.SocketPath,
 		Host:       session.Host,
+		Term:       term,
 	}
 	if session.Bundle() != nil {
 		cfg.BundlePath = session.Bundle().Root()
@@ -406,12 +408,13 @@ func sessionShellConfig(session *master.MasterSession, bundlePath string) shell.
 }
 
 // BuildEmbeddedShellFromSession starts an embedded interactive shell for an
-// active MasterSession at the given size.
-func BuildEmbeddedShellFromSession(session *master.MasterSession, bundlePath string, cols, rows int) (*EmbeddedShell, error) {
+// active MasterSession at the given size. term selects the terminal emulation
+// type reported to the remote side (see shell.ResolveTerm).
+func BuildEmbeddedShellFromSession(session *master.MasterSession, bundlePath, term string, cols, rows int) (*EmbeddedShell, error) {
 	if session == nil {
 		return nil, errors.New("cannot launch shell: nil master session")
 	}
-	return NewEmbeddedShell(sessionShellConfig(session, bundlePath), cols, rows)
+	return NewEmbeddedShell(sessionShellConfig(session, bundlePath, term), cols, rows)
 }
 
 // NewEmbeddedShell spawns the shell command attached to a new PTY and starts

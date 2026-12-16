@@ -591,3 +591,43 @@ func TestSaveAndEditAndDeleteHostEntry(t *testing.T) {
 		t.Errorf("expected 0 hosts after deletion, got %d", len(hostsAfterDelete))
 	}
 }
+
+func TestHostEntryTerminalType(t *testing.T) {
+	configContent := `
+Host plain
+    HostName 192.0.2.1
+
+Host legacy
+    HostName 192.0.2.2
+    SetEnv TERM=vt100
+
+Host multi
+    HostName 192.0.2.3
+    SetEnv FOO=bar TERM=xterm
+`
+	cfg, err := LoadConfigFromString(configContent)
+	if err != nil {
+		t.Fatalf("LoadConfigFromString failed: %v", err)
+	}
+
+	tests := []struct {
+		alias    string
+		expected string
+	}{
+		{"plain", ""},
+		{"legacy", "vt100"},
+		{"multi", "xterm"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.alias, func(t *testing.T) {
+			host, err := FindHost(cfg, tt.alias)
+			if err != nil {
+				t.Fatalf("FindHost(%q) failed: %v", tt.alias, err)
+			}
+			if got := host.TerminalType(); got != tt.expected {
+				t.Errorf("TerminalType() = %q; want %q", got, tt.expected)
+			}
+		})
+	}
+}

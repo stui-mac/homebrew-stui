@@ -220,3 +220,102 @@ func TestBuildShellCmdWithConfig_BundleAndConfigFile(t *testing.T) {
 		t.Errorf("expected PATH to contain %q, got: %s", binDir, pathEnv)
 	}
 }
+
+func TestResolveTerm(t *testing.T) {
+	tests := []struct {
+		name      string
+		requested string
+		expected  string
+	}{
+		{"empty falls back to default", "", DefaultTerm},
+		{"unsupported falls back to default", "ghostty", DefaultTerm},
+		{"whitespace is trimmed", "  vt100  ", "vt100"},
+		{"default is supported", "xterm-256color", "xterm-256color"},
+		{"plain xterm", "xterm", "xterm"},
+		{"screen-256color", "screen-256color", "screen-256color"},
+		{"dumb", "dumb", "dumb"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ResolveTerm(tt.requested); got != tt.expected {
+				t.Errorf("ResolveTerm(%q) = %q; want %q", tt.requested, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestBuildShellCmdWithConfig_Term(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockSSH := filepath.Join(tmpDir, "ssh")
+	_ = os.WriteFile(mockSSH, []byte("#!/bin/sh\n"), 0755)
+
+	termFromEnv := func(cmdEnv []string) string {
+		for _, e := range cmdEnv {
+			if strings.HasPrefix(e, "TERM=") {
+				return strings.TrimPrefix(e, "TERM=")
+			}
+		}
+		return ""
+	}
+
+	t.Run("supported term overrides ambient TERM", func(t *testing.T) {
+		t.Setenv("TERM", "something-ambient")
+		cmd, err := BuildShellCmdWithConfig(Config{
+			BundlePath: mockSSH,
+			Host:       "remote-host",
+			Term:       "vt100",
+		})
+		if err != nil {
+			t.Fatalf("BuildShellCmdWithConfig failed: %v", err)
+		}
+		if got := termFromEnv(cmd.Env); got != "vt100" {
+			t.Errorf("TERM = %q; want %q", got, "vt100")
+		}
+	})
+
+	t.Run("unsupported term falls back to default", func(t *testing.T) {
+		t.Setenv("TERM", "something-ambient")
+		cmd, err := BuildShellCmdWithConfig(Config{
+			BundlePath: mockSSH,
+			Host:       "remote-host",
+			Term:       "not-a-real-term",
+		})
+		if err != nil {
+			t.Fatalf("BuildShellCmdWithConfig failed: %v", err)
+		}
+		if got := termFromEnv(cmd.Env); got != DefaultTerm {
+			t.Errorf("TERM = %q; want %q", got, DefaultTerm)
+		}
+	})
+
+	t.Run("empty term keeps ambient TERM", func(t *testing.T) {
+		t.Setenv("TERM", "something-ambient")
+		cmd, err := BuildShellCmdWithConfig(Config{
+			BundlePath: mockSSH,
+			Host:       "remote-host",
+		})
+		if err != nil {
+			t.Fatalf("BuildShellCmdWithConfig failed: %v", err)
+		}
+		if got := termFromEnv(cmd.Env); got != "something-ambient" {
+			t.Errorf("TERM = %q; want %q", got, "something-ambient")
+		}
+	})
+
+	t.Run("extra env still wins over term", func(t *testing.T) {
+		t.Setenv("TERM", "something-ambient")
+		cmd, err := BuildShellCmdWithConfig(Config{
+			BundlePath: mockSSH,
+			Host:       "remote-host",
+			Term:       "vt100",
+			ExtraEnv:   []string{"TERM=xterm"},
+		})
+		if err != nil {
+			t.Fatalf("BuildShellCmdWithConfig failed: %v", err)
+		}
+		if got := termFromEnv(cmd.Env); got != "xterm" {
+			t.Errorf("TERM = %q; want %q", got, "xterm")
+		}
+	})
+}

@@ -14,6 +14,41 @@ import (
 // DefaultTerm is the default terminal emulation type if TERM is not set in the environment.
 const DefaultTerm = "xterm-256color"
 
+// SupportedTerms lists the terminal types the embedded terminal emulator
+// (charmbracelet/x/vt, an xterm-compatible VT emulator with 256-color support)
+// can faithfully render. A host may select one via `SetEnv TERM=<type>` in the
+// SSH config; anything not listed here falls back to DefaultTerm.
+var SupportedTerms = []string{
+	"xterm-256color",
+	"xterm",
+	"xterm-color",
+	"screen",
+	"screen-256color",
+	"tmux",
+	"tmux-256color",
+	"rxvt",
+	"rxvt-unicode",
+	"linux",
+	"vt100",
+	"vt102",
+	"vt220",
+	"vt320",
+	"ansi",
+	"dumb",
+}
+
+// ResolveTerm validates a requested terminal type against SupportedTerms,
+// returning DefaultTerm for empty or unsupported values.
+func ResolveTerm(requested string) string {
+	t := strings.TrimSpace(requested)
+	for _, s := range SupportedTerms {
+		if s == t {
+			return t
+		}
+	}
+	return DefaultTerm
+}
+
 // Config encapsulates configuration parameters for building an interactive shell command.
 type Config struct {
 	BundlePath string
@@ -22,6 +57,11 @@ type Config struct {
 	ConfigFile string
 	SocketPath string
 	Host       string
+	// Term is the terminal emulation type (TERM) reported for the session,
+	// e.g. from the host's `SetEnv TERM=<type>` SSH config directive. When
+	// empty, the ambient TERM is inherited (falling back to DefaultTerm);
+	// non-empty values are validated via ResolveTerm.
+	Term       string
 	CustomArgs []string
 	ExtraEnv   []string
 	Stdin      *os.File
@@ -82,11 +122,15 @@ func BuildShellCmdWithConfig(cfg Config) (*exec.Cmd, error) {
 	}
 
 	args := BuildShellArgsWithConfig(cfg)
-	log.Printf("[shell] Building shell command for host %q (binary=%s, socket=%s, args=%v)", cfg.Host, sshBinary, cfg.SocketPath, args)
+	term := ""
+	if cfg.Term != "" {
+		term = ResolveTerm(cfg.Term)
+	}
+	log.Printf("[shell] Building shell command for host %q (binary=%s, socket=%s, term=%s, args=%v)", cfg.Host, sshBinary, cfg.SocketPath, ResolveTerm(term), args)
 	cmd := exec.Command(sshBinary, args...)
 
 	// Build environment variables with SSH_SK_HELPER, TERM, and prepended PATH
-	cmd.Env = BuildShellEnvWithBinDir(skHelper, binDir, cfg.ExtraEnv...)
+	cmd.Env = buildShellEnv(skHelper, binDir, term, cfg.ExtraEnv...)
 
 	// Attach standard OS I/O streams
 	if cfg.Stdin != nil {
@@ -153,6 +197,14 @@ func BuildShellEnv(skHelperPath string, extraEnv ...string) []string {
 
 // BuildShellEnvWithBinDir constructs the process environment ensuring SSH_SK_HELPER, TERM, and PATH (with binDir prepended) are properly set.
 func BuildShellEnvWithBinDir(skHelperPath string, binDir string, extraEnv ...string) []string {
+	return buildShellEnv(skHelperPath, binDir, "", extraEnv...)
+}
+
+// buildShellEnv constructs the process environment ensuring SSH_SK_HELPER, TERM,
+// and PATH (with binDir prepended) are properly set. A non-empty term is
+// validated via ResolveTerm and overrides the ambient TERM; an empty term keeps
+// the ambient TERM, falling back to DefaultTerm when unset.
+func buildShellEnv(skHelperPath, binDir, term string, extraEnv ...string) []string {
 	base := os.Environ()
 	envMap := make(map[string]string, len(base)+len(extraEnv)+3)
 
@@ -164,7 +216,9 @@ func BuildShellEnvWithBinDir(skHelperPath string, binDir string, extraEnv ...str
 	}
 
 	// Ensure TERM is set
-	if _, ok := envMap["TERM"]; !ok || envMap["TERM"] == "" {
+	if term != "" {
+		envMap["TERM"] = ResolveTerm(term)
+	} else if _, ok := envMap["TERM"]; !ok || envMap["TERM"] == "" {
 		envMap["TERM"] = DefaultTerm
 	}
 
