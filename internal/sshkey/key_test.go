@@ -164,18 +164,24 @@ func TestFindStandardPKCS11Providers(t *testing.T) {
 func TestImportYubiKeyOptions(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// 1. Test FIDO2 import handling when no physical device is attached
-	optsFIDO := ImportYubiKeyOptions{
-		Mode:      "fido2",
-		TargetDir: tmpDir,
-	}
-
-	_, err := ImportYubiKeyKeys(optsFIDO, "")
-	// On systems without a connected hardware token, it should return an informative error (e.g. no keys found)
-	if err == nil {
-		t.Logf("Successfully imported resident keys (if hardware token present)")
+	// 1. Test FIDO2 import handling. This shells out to ssh-keygen -K which
+	// probes an attached FIDO2 authenticator and blocks on a PIN prompt if one
+	// is present, so it only runs when opted in via STUI_FIDO_HW_TESTS=1.
+	if os.Getenv("STUI_FIDO_HW_TESTS") != "1" {
+		t.Log("Skipping hardware FIDO2 import; set STUI_FIDO_HW_TESTS=1 to enable")
 	} else {
-		t.Logf("Expected error when no physical hardware token: %v", err)
+		optsFIDO := ImportYubiKeyOptions{
+			Mode:      "fido2",
+			TargetDir: tmpDir,
+		}
+
+		_, err := ImportYubiKeyKeys(optsFIDO, "")
+		// On systems without a connected hardware token, it should return an informative error (e.g. no keys found)
+		if err == nil {
+			t.Logf("Successfully imported resident keys (if hardware token present)")
+		} else {
+			t.Logf("Expected error when no physical hardware token: %v", err)
+		}
 	}
 
 	// 2. Test Smartcard / PIV import handling with a mock provider or invalid provider
@@ -185,7 +191,7 @@ func TestImportYubiKeyOptions(t *testing.T) {
 		Provider:  "/nonexistent/libykcs11.so",
 	}
 
-	_, err = ImportYubiKeyKeys(optsPIV, "")
+	_, err := ImportYubiKeyKeys(optsPIV, "")
 	if err == nil {
 		t.Errorf("expected error with nonexistent provider library")
 	}
