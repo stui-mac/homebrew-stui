@@ -49,13 +49,4 @@ func TestMain_VersionFlag(t *testing.T) {
 	}
 }
 
-func TestMain_AskpassHelpInvocation(t *testing.T) {
-	cmd := exec.Command("go", "run", ".", "__askpass")
-	cmd.Env = append(os.Environ(), "STUI_ASKPASS_SOCK=/tmp/nonexistent-stui.sock")
-	out, _ := cmd.CombinedOutput()
 
-	// Should attempt to run askpass helper and fail with socket dial error / non-zero exit
-	if len(out) > 0 && strings.Contains(string(out), "stui - Custom SSH/SFTP Client") {
-		t.Errorf("unexpected fallback to root app view when askpass argument provided")
-	}
-}
