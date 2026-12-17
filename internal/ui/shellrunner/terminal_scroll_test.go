@@ -153,6 +153,92 @@ func TestDragAutoScrollExtendsSelection(t *testing.T) {
 	}
 }
 
+func TestAltScreenDisablesScrolling(t *testing.T) {
+	ptmx, pts, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = pts.Close() })
+	const cols, rows = 40, 5
+	term := NewAttachedTerminal(ptmx, "testhost", cols, rows)
+	t.Cleanup(term.Close)
+
+	// Shell history fills the scrollback first.
+	go func() {
+		for i := 0; i < 30; i++ {
+			fmt.Fprintf(pts, "row-%02d\r\n", i)
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	prev := -1
+	for time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		if n := term.emu.ScrollbackLen(); n == prev && n > 0 {
+			break
+		} else {
+			prev = n
+		}
+	}
+	if term.emu.ScrollbackLen() < 20 {
+		t.Fatalf("scrollback not filled: %d", term.emu.ScrollbackLen())
+	}
+
+	// Scroll back into the history, as on a normal shell.
+	term.ScrollUp(3)
+	if !term.ScrolledUp() {
+		t.Fatal("expected to be scrolled up before entering the alternate screen")
+	}
+
+	// A full-screen app (vim, nano, ...) switches to the alternate screen.
+	if _, err := pts.WriteString("\x1b[?1049h"); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	for !term.AltScreenActive() {
+		time.Sleep(10 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the alternate screen")
+		}
+	}
+
+	// Rendering must not overlay main-screen history on the app's grid, and
+	// any scroll offset from before the app started is dropped.
+	view := term.View()
+	if strings.Contains(view, "row-") {
+		t.Fatalf("alternate-screen view must not show scrollback history:\n%s", view)
+	}
+	if term.ScrolledUp() {
+		t.Fatalf("scroll offset should reset on the alternate screen, got %d", term.ScrollOffset())
+	}
+
+	// Scrolling is disabled while the app runs: the viewport stays pinned
+	// to live output no matter how far the user scrolls back.
+	term.ScrollUp(10)
+	if term.ScrolledUp() || term.ScrollOffset() != 0 {
+		t.Fatalf("ScrollUp must be a no-op on the alternate screen, got offset %d", term.ScrollOffset())
+	}
+	term.MousePress(0, rows-1)
+	term.MouseDrag(0, -1) // drag past the top edge: no auto-scroll either
+	if term.ScrollOffset() != 0 {
+		t.Fatalf("drag auto-scroll must be disabled on the alternate screen, got offset %d", term.ScrollOffset())
+	}
+	term.MouseRelease()
+
+	// Leaving the app restores normal scrollback scrolling.
+	if _, err := pts.WriteString("\x1b[?1049l"); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	for term.AltScreenActive() {
+		time.Sleep(10 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatal("timed out leaving the alternate screen")
+		}
+	}
+	term.ScrollUp(3)
+	if term.ScrollOffset() != 3 {
+		t.Fatalf("expected scrolling to work again after leaving the alternate screen, got %d", term.ScrollOffset())
+	}
+}
+
 func TestSelectionStreamSemantics(t *testing.T) {
 	ptmx, pts, err := pty.Open()
 	if err != nil {

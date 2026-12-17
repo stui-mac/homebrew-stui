@@ -331,13 +331,29 @@ func (t *EmbeddedTerminal) WriteInput(p []byte) {
 // scrollback. (tmux manages its own history instead — its client renders
 // copy-mode itself, so the app forwards wheel events to the PTY there.)
 
+// AltScreenActive reports whether the attached program currently renders on
+// the terminal's alternate screen — the signal every full-screen TUI uses
+// (vim, nano, htop, claude code, ...). While it is true the scrollback
+// viewport is disabled: the alternate screen produces no history of its own,
+// so scrolling would only overlay stale main-screen lines on top of the
+// running application's UI.
+func (t *EmbeddedTerminal) AltScreenActive() bool {
+	return t.emu.IsAltScreen()
+}
+
 // ScrollUp moves the viewport n lines back into the scrollback, clamped to
-// the oldest recorded line.
+// the oldest recorded line. It is a no-op — and snaps the viewport back to
+// live output — while a full-screen app owns the alternate screen.
 func (t *EmbeddedTerminal) ScrollUp(n int) {
 	if n <= 0 {
 		return
 	}
 	t.mu.Lock()
+	if t.emu.IsAltScreen() {
+		t.scrollUp = 0
+		t.mu.Unlock()
+		return
+	}
 	t.scrollUp = min(t.scrollUp+n, t.emu.ScrollbackLen())
 	t.mu.Unlock()
 }
@@ -360,9 +376,15 @@ func (t *EmbeddedTerminal) ScrollToBottom() {
 	t.mu.Unlock()
 }
 
-// ScrollTop jumps the viewport to the oldest line in the scrollback.
+// ScrollTop jumps the viewport to the oldest line in the scrollback. Like
+// ScrollUp it is disabled while a full-screen app owns the alternate screen.
 func (t *EmbeddedTerminal) ScrollTop() {
 	t.mu.Lock()
+	if t.emu.IsAltScreen() {
+		t.scrollUp = 0
+		t.mu.Unlock()
+		return
+	}
 	t.scrollUp = t.emu.ScrollbackLen()
 	t.mu.Unlock()
 }
@@ -502,7 +524,11 @@ func (t *EmbeddedTerminal) MouseDrag(x, y int) {
 	// Dragging above the viewport: scroll the viewport back into the
 	// scrollback until the phantom row comes into view (or history runs
 	// out, in which case the selection simply pins to the top row).
-	for y < 0 && t.scrollUp < t.emu.ScrollbackLen() {
+	// Disabled while a full-screen app owns the alternate screen: there is
+	// no history to scroll into, and moving the viewport would distort the
+	// running application's UI.
+	altScreen := t.emu.IsAltScreen()
+	for y < 0 && !altScreen && t.scrollUp < t.emu.ScrollbackLen() {
 		t.scrollUp++
 		y++
 	}
@@ -769,6 +795,18 @@ func (t *EmbeddedTerminal) View() string {
 	up := t.scrollUp
 	t.mu.Unlock()
 	sbLen := base.ScrollbackLen()
+	// A full-screen app on the alternate screen owns the whole grid: never
+	// overlay main-screen history on it, and drop any scroll offset left
+	// over from before the app started so returning to the shell resumes
+	// cleanly.
+	if base.IsAltScreen() {
+		if up > 0 {
+			t.mu.Lock()
+			t.scrollUp = 0
+			t.mu.Unlock()
+		}
+		up = 0
+	}
 	scrolled := up > 0 && sbLen > 0
 	if scrolled {
 		top := max(sbLen-up, 0)

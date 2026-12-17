@@ -52,7 +52,13 @@ func TmuxListSessionsArgs() []string {
 //   - history-limit: a generous scrollback so selections can span real
 //     history,
 //   - explicit MouseDragEnd1Pane bindings in both key tables so releasing a
-//     drag always copies (and cancels) the selection.
+//     drag always copies (and cancels) the selection,
+//   - explicit root-table WheelUpPane/WheelDownPane bindings that route
+//     wheel events by pane state: a full-screen app on the alternate screen
+//     (vim, nano, htop, ...) receives the wheel itself instead of tmux
+//     entering copy-mode over its UI, while any other pane scrolls tmux's
+//     history as usual. tmux versions and user configs disagree on this
+//     routing, so stui binds it deterministically.
 func TmuxUxSetupArgs() []string {
 	return append([]string{"tmux"}, tmuxUxOptions()...)
 }
@@ -82,7 +88,19 @@ func tmuxUxOptions() []string {
 		"set", "-g", "set-clipboard", "on", sep,
 		"set", "-g", "history-limit", "10000", sep,
 		"bind", "-T", "copy-mode", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel", sep,
-		"bind", "-T", "copy-mode-vi", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel",
+		"bind", "-T", "copy-mode-vi", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel", sep,
+		// Wheel routing by pane state (the canonical tmux recipe): on a pane
+		// running an alternate-screen app (#{alternate_on}) the wheel is
+		// passed through to the program — which ignores it unless it handles
+		// mouse input itself — instead of tmux entering copy-mode over the
+		// app's UI. Everywhere else wheel-up enters copy-mode and scrolls
+		// the pane history; wheel-down passes through (copy-mode's own
+		// table handles scrolling and the auto-exit at the bottom).
+		"bind", "-T", "root", "WheelUpPane",
+		"if-shell", "-F", quoteRemoteArg("#{alternate_on}"),
+		quoteRemoteArg("send-keys -M"),
+		quoteRemoteArg("select-pane -t =; copy-mode -e; send-keys -M"), sep,
+		"bind", "-T", "root", "WheelDownPane", quoteRemoteArg("send-keys -M"),
 	}
 }
 

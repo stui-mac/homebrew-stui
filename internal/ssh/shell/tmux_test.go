@@ -2,6 +2,7 @@ package shell
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +53,30 @@ func TestQuoteRemoteArg(t *testing.T) {
 	}
 	if got := quoteRemoteArg("it's"); got != `'it'\''s'` {
 		t.Errorf("unexpected quoting of embedded quote: %q", got)
+	}
+}
+
+// TestTmuxUxWheelRouting guards the root-table wheel bindings: the
+// alternate-screen check must be a quoted format string (the remote shell
+// would otherwise eat '#' as a comment) and the passthrough/copy-mode
+// commands must survive as single tmux arguments.
+func TestTmuxUxWheelRouting(t *testing.T) {
+	args := TmuxUxSetupArgs()
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"'#{alternate_on}'",
+		"'send-keys -M'",
+		"'select-pane -t =; copy-mode -e; send-keys -M'",
+		"WheelUpPane",
+		"WheelDownPane",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("TmuxUxSetupArgs missing %s in: %s", want, joined)
+		}
+	}
+	// The unquoted '#' must never reach the remote shell.
+	if strings.Contains(joined, "#{alternate_on}") && !strings.Contains(joined, "'#{alternate_on}'") {
+		t.Errorf("#{alternate_on} is not quoted: %s", joined)
 	}
 }
 
