@@ -1,7 +1,7 @@
 class Stui < Formula
   desc "Terminal SSH/SFTP client with FIDO2/YubiKey support"
   homepage "https://github.com/noel/stui"
-  version "0.2.7"
+  version "0.2.8"
   license "Apache-2.0"
 
   head "https://github.com/noel/stui.git", branch: "main"
@@ -12,8 +12,8 @@ class Stui < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.2.7/stui-v0.2.7-darwin-arm64.tar.gz"
-      sha256 "2ccffa2d3130dedf5f7492df16d8735d9f8f3f5b8b1bbc3f4a30b0da6346527d"
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.2.8/stui-v0.2.8-darwin-arm64.tar.gz"
+      sha256 "be1899702b0133daaa4ae6a161fa2f061af581ad0caf2305a778ab8d478cca62"
     end
   end
 
