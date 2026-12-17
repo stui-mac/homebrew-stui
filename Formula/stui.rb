@@ -22,8 +22,12 @@ class Stui < Formula
       # Build stui Go binary; OpenSSH comes from the "openssh" dependency
       system "go", "build", *std_go_args(ldflags: "-s -w -X main.Version=v#{version}"), "./cmd/stui"
     else
-      # Install pre-compiled binary
-      bin.install "bin/stui"
+      # Install pre-compiled binary. The release tarball nests it under
+      # bin/, but Homebrew collapses archives that contain a single
+      # top-level directory, so locate it by name to handle both layouts.
+      stui_bin = Dir.glob(buildpath/"**/stui").first
+      odie "stui binary not found in release archive" if stui_bin.nil?
+      bin.install stui_bin
     end
   end
 
