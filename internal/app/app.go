@@ -334,6 +334,84 @@ func (m *AppModel) activeEmbeddedShell() (sess *ServerSession, sh *shellrunner.E
 	return sess, sh, true
 }
 
+// handleTerminalMouse implements mouse support for the focused embedded
+// terminal (plain shell and tmux client alike):
+//
+//   - left-drag marks terminal text; releasing the button copies the marked
+//     text to the clipboard (system clipboard + OSC 52) and drops the mark
+//     immediately, GUI-terminal style, so no stale highlight lingers,
+//   - right-click pastes the clipboard into the PTY.
+//
+// Mouse events never reach the PTY: selection works on the rendered emulator
+// grid, so whatever is on screen (shell output, tmux panes, alternate-screen
+// apps like nano or less) can be marked regardless of the program running in
+// there. Wheel events and input outside the terminal pane are ignored.
+func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	switch msg.Button {
+	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown, tea.MouseButtonWheelLeft, tea.MouseButtonWheelRight:
+		return m, nil
+	}
+	// The tmux menu/dialog own the screen while open.
+	if m.tmuxMenu || m.tmuxDialog {
+		return m, nil
+	}
+	sess, sh, ok := m.activeEmbeddedShell()
+	if !ok || sh.Detached() {
+		return m, nil
+	}
+
+	// Map screen coordinates to terminal cells. The terminal pane starts
+	// below the header (1 row); the tmux tab reserves one more row for the
+	// session switcher bar.
+	originY := 1
+	if m.ActiveTabType == TabTypeTmux {
+		originY += 1
+	}
+	x, y := msg.X, msg.Y-originY
+	if y < 0 {
+		return m, nil
+	}
+
+	switch msg.Action {
+	case tea.MouseActionPress:
+		if msg.Button == tea.MouseButtonRight {
+			return m.pasteClipboard(sh)
+		}
+		sh.ClearSelection()
+		sh.MousePress(x, y)
+
+	case tea.MouseActionMotion:
+		if msg.Button == tea.MouseButtonLeft {
+			sh.MouseDrag(x, y)
+		}
+
+	case tea.MouseActionRelease:
+		if msg.Button == tea.MouseButtonLeft {
+			if text := sh.MouseRelease(); strings.TrimSpace(text) != "" {
+				if err := shellrunner.CopyTextToClipboard(text); err != nil {
+					return m, m.setToast(err.Error(), true, 2*time.Second)
+				}
+				log.Printf("[app] mouse-copied %d chars from embedded terminal on host %q", len([]rune(text)), sess.Host.Alias)
+				cmd := m.setToast(fmt.Sprintf("Copied %d characters to clipboard", len([]rune(text))), false, 2*time.Second)
+				return m, tea.Batch(cmd, m.listenShellCmd(sh))
+			}
+		}
+	}
+	return m, m.listenShellCmd(sh)
+}
+
+// pasteClipboard writes the system clipboard contents into the embedded
+// terminal's PTY, the same way a terminal emulator's paste command does.
+func (m *AppModel) pasteClipboard(sh *shellrunner.EmbeddedShell) (tea.Model, tea.Cmd) {
+	text := shellrunner.ReadClipboardText()
+	if strings.TrimSpace(text) == "" {
+		return m, m.setToast("Clipboard is empty", false, 2*time.Second)
+	}
+	sh.WriteInput([]byte(text))
+	log.Printf("[app] pasted %d chars from clipboard into embedded terminal on host %q", len([]rune(text)), m.ActiveHost)
+	return m, m.setToast("Pasted from clipboard", false, 2*time.Second)
+}
+
 // openEmbeddedShell starts (or re-focuses) an in-TUI interactive shell for the
 // session and switches the UI to the shell tab.
 func (m *AppModel) openEmbeddedShell(sess *ServerSession) tea.Cmd {
@@ -1814,6 +1892,9 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.Footer.SetState(helpfooter.ScreenSessionHub)
 			}
 		}
+
+	case tea.MouseMsg:
+		return m.handleTerminalMouse(msg)
 
 	case tea.KeyMsg:
 		// While the "new tmux session" name dialog is open it owns all

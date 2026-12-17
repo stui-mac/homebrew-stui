@@ -193,6 +193,15 @@ func parseTmuxSessionNames(out string) []string {
 // attaches to the first one; the shared default "stui" session is only
 // created when the host has no tmux sessions at all. term selects the
 // terminal emulation type reported to the remote side (see shell.ResolveTerm).
+//
+// Mouse support: like the plain embedded shell, the tmux client supports
+// mouse selection handled locally by the app (see EmbeddedTerminal's
+// MousePress/MouseDrag/MouseRelease): dragging marks whatever tmux renders —
+// panes, status bar, copy-mode output — and releases copy it to the local
+// clipboard, while right-click pastes the clipboard into the tmux PTY. Mouse
+// events are never forwarded to the remote tmux, so tmux's own "mouse"
+// option is irrelevant here and no SGR mouse sequences leak to the remote
+// side.
 func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, term string, cols, rows int) (*EmbeddedShell, string, error) {
 	if session == nil {
 		return nil, "", errors.New("cannot launch tmux: nil master session")

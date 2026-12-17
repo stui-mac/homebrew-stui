@@ -358,3 +358,75 @@ func TestEmbeddedTerminal_ViewPaddedToWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedTerminal_MouseSelection(t *testing.T) {
+	// Drive an attached terminal directly through a PTY pair: feed known
+	// lines into the emulator, then verify mouse drag/copy semantics on the
+	// rendered grid.
+	ptmx, pts, err := pty.Open()
+	if err != nil {
+		t.Fatalf("pty.Open failed: %v", err)
+	}
+	defer ptmx.Close()
+	defer pts.Close()
+
+	term := NewAttachedTerminal(ptmx, "test-host", 20, 5)
+	defer term.Close()
+
+	if _, err := pts.WriteString("hello\r\nworld\r\n"); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(term.View(), "hello") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for output, view:\n%s", term.View())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Without a selection there is no highlight and no text.
+	if got := term.SelectedText(); got != "" {
+		t.Errorf("expected empty selection, got %q", got)
+	}
+
+	// Drag from the first row across both rows (bottom-up order on purpose
+	// to exercise normalization).
+	term.MousePress(0, 1)
+	term.MouseDrag(4, 0)
+	got := term.MouseRelease()
+	if got != "hello\nworld" {
+		t.Errorf("SelectedText = %q, want %q", got, "hello\nworld")
+	}
+
+	// While dragging, the marked rectangle is highlighted.
+	before := term.View()
+	term.MousePress(0, 0)
+	term.MouseDrag(4, 1)
+	if marked := term.View(); !hasReverseAnsi(marked) || marked == before {
+		t.Error("expected the marked region to be highlighted while dragging")
+	}
+
+	// Releasing copies the text and drops the mark at once: no stale
+	// highlight may linger over subsequent output or typing.
+	if text := term.MouseRelease(); text != "hello\nworld" {
+		t.Errorf("release text = %q, want %q", text, "hello\nworld")
+	}
+	if v := term.View(); v != before {
+		t.Error("expected the selection highlight to be gone after release")
+	}
+	if got := term.SelectedText(); got != "" {
+		t.Errorf("expected empty selection after release, got %q", got)
+	}
+
+	// A single-row drag trims trailing blanks.
+	term.MousePress(4, 0)
+	term.MouseDrag(19, 0)
+	if got := term.MouseRelease(); got != "o" {
+		t.Errorf("single-cell selection = %q, want %q", got, "o")
+	}
+}
+
+// hasReverseAnsi reports whether s contains a reverse-video SGR sequence.
+func hasReverseAnsi(s string) bool {
+	return strings.Contains(s, "\x1b[7m") || strings.Contains(s, ";7m")
+}

@@ -234,11 +234,11 @@ func (m Model) ShortHelp() []key.Binding {
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
-		return []key.Binding{m.keys.Detach}
+		return []key.Binding{m.keys.Detach, mouseHelpBinding()}
 	case ScreenTmux:
 		// Same forwarding caveat as ScreenShell; F5-F10 and F12 are
 		// intercepted by the app before bytes reach the PTY.
-		return []key.Binding{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose, m.keys.Detach}
+		return []key.Binding{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose, m.keys.Detach, mouseHelpBinding()}
 	default:
 		return []key.Binding{m.keys.Help, m.keys.Quit}
 	}
@@ -402,4 +402,10 @@ func (m Model) View() string {
 		MaxWidth(m.width).
 		Padding(0, 1).
 		Render(strings.Join(lines, "\n"))
+}
+
+// mouseHelpBinding is a display-only hint for the embedded-terminal mouse
+// support: left-drag marks text (copied on release), right-click pastes.
+func mouseHelpBinding() key.Binding {
+	return key.NewBinding(key.WithKeys("drag"), key.WithHelp("drag", "copy, r-click paste"))
 }

@@ -2,12 +2,15 @@ package shellrunner
 
 import (
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
 
+	"github.com/atotto/clipboard"
+	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	tea "github.com/charmbracelet/bubbletea"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -56,6 +59,17 @@ type EmbeddedTerminal struct {
 	suspended bool // true while detached: process keeps running, input is not forwarded
 	stopRead  bool // set by Close: the read loop winds down and closes the master fd
 	observer  func([]byte)
+
+	// Mouse text selection: inclusive cell coordinates of the drag anchor
+	// (selX0/selY0) and its current end (selX1/selY1). Guarded by mu.
+	// The mark is transient: it only exists while dragging and is cleared
+	// on release, so a stale highlight can never linger over the screen.
+	hasSelection bool
+	selecting    bool
+	selX0        int
+	selY0        int
+	selX1        int
+	selY1        int
 
 	events chan tea.Msg
 }
@@ -269,6 +283,183 @@ func (t *EmbeddedTerminal) WriteInput(p []byte) {
 	_, _ = m.Write(p)
 }
 
+// --- Mouse text selection -------------------------------------------------
+//
+// The embedded terminal renders into a TUI pane, so mouse events arrive as
+// cell coordinates and never reach the process on the PTY. Selection is
+// therefore handled locally, like in a desktop terminal emulator: drag to
+// mark cells, copy the marked text on release, and paste the clipboard back
+// into the PTY. This works for the plain shell and the tmux client alike,
+// since the text is read from the rendered emulator grid — whatever is on
+// screen (shell output, tmux panes, alternate-screen apps) can be marked.
+
+// MousePress starts a selection anchored at cell (x, y), replacing any
+// previous selection. Coordinates outside the screen are clamped.
+func (t *EmbeddedTerminal) MousePress(x, y int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.exited {
+		return
+	}
+	x, y = clampCell(t.emu.Width(), t.emu.Height(), x, y)
+	t.selecting = true
+	t.hasSelection = true
+	t.selX0, t.selY0 = x, y
+	t.selX1, t.selY1 = x, y
+}
+
+// MouseDrag extends the ongoing selection toward cell (x, y). It is a no-op
+// when no selection is in progress (e.g. stray motion events after a release).
+func (t *EmbeddedTerminal) MouseDrag(x, y int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.selecting {
+		return
+	}
+	t.selX1, t.selY1 = clampCell(t.emu.Width(), t.emu.Height(), x, y)
+}
+
+// MouseRelease finishes the drag and returns the selected text ("" when the
+// selection is empty). Like a GUI terminal's copy-on-select, the mark is
+// transient: the highlight is removed as soon as the button is released, so
+// no stale selection lingers while subsequent output or typing scrolls the
+// screen.
+func (t *EmbeddedTerminal) MouseRelease() string {
+	t.mu.Lock()
+	t.selecting = false
+	t.mu.Unlock()
+	// Extract first, then drop the mark: the highlight must be gone as soon
+	// as the button is released.
+	text := t.SelectedText()
+	t.ClearSelection()
+	return text
+}
+
+// ClearSelection drops the current selection and its highlight.
+func (t *EmbeddedTerminal) ClearSelection() {
+	t.mu.Lock()
+	t.selecting = false
+	t.hasSelection = false
+	t.mu.Unlock()
+}
+
+// SelectedText returns the text inside the selection rectangle — one line per
+// terminal row with trailing blanks trimmed — or "" when nothing can be
+// selected. The text is extracted from a consistent snapshot of the emulator
+// grid, so it matches exactly what View paints (including the highlight).
+func (t *EmbeddedTerminal) SelectedText() string {
+	base := t.emu
+	w, h := base.Width(), base.Height()
+	if w < 1 || h < 1 {
+		return ""
+	}
+
+	t.mu.Lock()
+	x0, y0 := t.selX0, t.selY0
+	x1, y1 := t.selX1, t.selY1
+	none := !t.hasSelection
+	t.mu.Unlock()
+	if none {
+		return ""
+	}
+
+	// Normalize (drag direction may be reversed) and clamp to the screen.
+	x0, x1 = min(x0, x1), max(x0, x1)
+	y0, y1 = min(y0, y1), max(y0, y1)
+	x0, x1 = max(x0, 0), min(x1, w-1)
+	y0, y1 = max(y0, 0), min(y1, h-1)
+
+	buf := uv.NewScreenBuffer(w, h)
+	base.Draw(&buf, base.Bounds())
+
+	lines := make([]string, 0, y1-y0+1)
+	for y := y0; y <= y1; y++ {
+		var sb strings.Builder
+		for x := x0; x <= x1; x++ {
+			if cell := buf.CellAt(x, y); cell != nil {
+				sb.WriteString(cell.Content)
+			}
+		}
+		lines = append(lines, strings.TrimRight(sb.String(), " \t"))
+	}
+	return strings.Trim(strings.Join(lines, "\n"), "\n")
+}
+
+// clampCell clamps a cell coordinate to the current screen size.
+func clampCell(w, h, x, y int) (int, int) {
+	return min(max(x, 0), max(w-1, 0)), min(max(y, 0), max(h-1, 0))
+}
+
+// highlightSelection paints the current mouse selection in reverse video so
+// the marked region is visible while dragging.
+func (t *EmbeddedTerminal) highlightSelection(buf uv.ScreenBuffer) {
+	t.mu.Lock()
+	x0, y0 := t.selX0, t.selY0
+	x1, y1 := t.selX1, t.selY1
+	none := !t.hasSelection
+	t.mu.Unlock()
+	if none {
+		return
+	}
+
+	w, h := buf.Width(), buf.Height()
+	if w < 1 || h < 1 {
+		return
+	}
+	// Normalize and clamp the rectangle.
+	lx, hx := min(x0, x1), max(x0, x1)
+	ly, hy := min(y0, y1), max(y0, y1)
+	lx, hx = max(lx, 0), min(hx, w-1)
+	ly, hy = max(ly, 0), min(hy, h-1)
+
+	for y := ly; y <= hy; y++ {
+		for x := lx; x <= hx; x++ {
+			cell := buf.CellAt(x, y)
+			if cell == nil {
+				continue
+			}
+			cell = cell.Clone()
+			cell.Style.Attrs |= uv.AttrReverse
+			buf.SetCell(x, y, cell)
+		}
+	}
+}
+
+// CopyTextToClipboard copies text to the local system clipboard, mirroring
+// the strategy used elsewhere in stui: an OSC 52 sequence is emitted for
+// tmux/screen integration and the native clipboard (pbcopy, xclip, ...) is
+// written as well. Either success path is enough; failures are only logged.
+func CopyTextToClipboard(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("nothing to copy")
+	}
+
+	oscSeq := osc52.New(text)
+	if os.Getenv("TMUX") != "" {
+		_, _ = oscSeq.Tmux().WriteTo(os.Stderr)
+	} else if strings.HasPrefix(os.Getenv("TERM"), "screen") {
+		_, _ = oscSeq.Screen().WriteTo(os.Stderr)
+	} else {
+		_, _ = oscSeq.WriteTo(os.Stderr)
+	}
+
+	if err := clipboard.WriteAll(text); err != nil {
+		log.Printf("[shellrunner] Native clipboard write returned: %v (OSC 52 sequence was also sent)", err)
+	}
+	return nil
+}
+
+// ReadClipboardText returns the current system clipboard contents, or "" when
+// the clipboard is unavailable or empty.
+func ReadClipboardText() string {
+	text, err := clipboard.ReadAll()
+	if err != nil {
+		log.Printf("[shellrunner] Clipboard read failed: %v", err)
+		return ""
+	}
+	return text
+}
+
 // Resize updates both the PTY window size and the emulator dimensions.
 func (t *EmbeddedTerminal) Resize(cols, rows int) {
 	if cols < 2 || rows < 2 {
@@ -344,50 +535,50 @@ func (t *EmbeddedTerminal) Close() {
 func (t *EmbeddedTerminal) View() string {
 	base := t.emu
 	w := base.Width()
-	if base.CursorHidden() {
-		return padToWidth(base.Render(), w)
-	}
-	pos := base.CursorPosition()
 	h := base.Height()
-	if pos.X < 0 || pos.Y < 0 || pos.X >= w || pos.Y >= h {
-		return padToWidth(base.Render(), w)
-	}
 
 	// Snapshot the emulator into a local buffer. Draw is lock-protected by
 	// SafeEmulator, so this is a consistent point-in-time copy and the
-	// overlay below cannot race with the PTY reader goroutine.
+	// overlays below cannot race with the PTY reader goroutine.
 	buf := uv.NewScreenBuffer(w, h)
 	base.Draw(&buf, base.Bounds())
 
-	cell := buf.CellAt(pos.X, pos.Y)
-	if cell == nil {
-		cell = &uv.Cell{}
-	} else {
-		cell = cell.Clone()
-	}
+	// Mouse selection highlight (reverse video over the marked rectangle).
+	t.highlightSelection(buf)
 
-	style, _ := base.CursorStyle()
-	switch style {
-	case vt.CursorBlock:
-		// Block cursor: reverse video, exactly what a terminal does with
-		// the DECSCUSR block style (and what nano's termcap uses).
-		cell.Style.Attrs |= uv.AttrReverse
-	case vt.CursorUnderline, vt.CursorBar:
-		// A text grid cannot draw a sub-cell bar; approximate both with a
-		// single underline so the cursor stays visible.
-		cell.Style.Underline = uv.UnderlineStyleSingle
-	}
-	if cc := base.CursorColor(); cc != nil {
-		if style == vt.CursorBlock {
-			// With reverse video the cell's foreground is painted as the
-			// background, so route the cursor color there.
-			cell.Style.Fg = cc
-		} else {
-			cell.Style.UnderlineColor = cc
+	if !base.CursorHidden() {
+		if pos := base.CursorPosition(); pos.X >= 0 && pos.Y >= 0 && pos.X < w && pos.Y < h {
+			cell := buf.CellAt(pos.X, pos.Y)
+			if cell == nil {
+				cell = &uv.Cell{}
+			} else {
+				cell = cell.Clone()
+			}
+
+			style, _ := base.CursorStyle()
+			switch style {
+			case vt.CursorBlock:
+				// Block cursor: reverse video, exactly what a terminal does with
+				// the DECSCUSR block style (and what nano's termcap uses).
+				cell.Style.Attrs |= uv.AttrReverse
+			case vt.CursorUnderline, vt.CursorBar:
+				// A text grid cannot draw a sub-cell bar; approximate both with a
+				// single underline so the cursor stays visible.
+				cell.Style.Underline = uv.UnderlineStyleSingle
+			}
+			if cc := base.CursorColor(); cc != nil {
+				if style == vt.CursorBlock {
+					// With reverse video the cell's foreground is painted as the
+					// background, so route the cursor color there.
+					cell.Style.Fg = cc
+				} else {
+					cell.Style.UnderlineColor = cc
+				}
+			}
+
+			buf.SetCell(pos.X, pos.Y, cell)
 		}
 	}
-
-	buf.SetCell(pos.X, pos.Y, cell)
 	return padToWidth(buf.Render(), w)
 }
 
