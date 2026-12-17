@@ -1,16 +1,14 @@
-name: Build & Verify OpenSSH Toolchain
+name: Build & Test
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
-  schedule:
-    - cron: '0 4 * * 1' # Weekly Monday run at 04:00 UTC
 
 jobs:
   build:
-    name: Build on macOS (arm64)
+    name: Build & test on macOS (arm64)
     runs-on: [self-hosted, macOS, ARM64]
     steps:
       - name: Checkout repository
@@ -21,19 +19,8 @@ jobs:
         with:
           go-version: '1.22'
 
-      - name: Install build tools (CMake & pkg-config)
-        run: |
-          command -v cmake >/dev/null || brew install cmake
-          command -v pkg-config >/dev/null || brew install pkg-config
-
-      - name: Build isolated OpenSSH bundle
-        run: |
-          sh build-stui.sh
-
-      - name: Verify static linkage and bundle integrity
-        run: |
-          . ./stui-env.sh
-          stui_verify
+      - name: Build
+        run: go build ./...
 
       - name: Run Go test suite
         env:

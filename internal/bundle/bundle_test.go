@@ -12,8 +12,8 @@ func TestFindBundleDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Find() failed: %v", err)
 	}
-	if err := b.Validate(); err != nil {
-		t.Fatalf("bundle validation failed: %v", err)
+	if err := b.ValidateSystem(); err != nil {
+		t.Fatalf("system validation failed: %v", err)
 	}
 
 	for _, name := range RequiredBinaries {
@@ -24,6 +24,14 @@ func TestFindBundleDefault(t *testing.T) {
 		if !filepath.IsAbs(p) {
 			t.Errorf("BinaryPath(%s) = %s; expected absolute path", name, p)
 		}
+	}
+
+	// Helpers and license files are only guaranteed for a full custom
+	// bundle. A resolved system OpenSSH (Homebrew, macOS) ships neither
+	// the full helper set nor the license layout, so stop here for those.
+	if err := b.Validate(); err != nil {
+		t.Logf("resolved OpenSSH is a system installation, not a full bundle: %v", err)
+		return
 	}
 
 	for _, name := range RequiredHelpers {
@@ -135,8 +143,8 @@ func TestExecuteBundledSSH(t *testing.T) {
 	}
 
 	// ssh -V writes to stderr. Version strings are intentionally not
-	// asserted: dependency versions are managed in versions.env and
-	// bumped automatically by the update-dependencies workflow.
+	// asserted: the version depends on which OpenSSH installation is
+	// resolved (bundled, Homebrew, or system).
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("ssh -V failed: %v (output: %s)", err, string(out))
@@ -151,6 +159,9 @@ func TestRelocatedBundleExecution(t *testing.T) {
 	origBundle, err := Find()
 	if err != nil {
 		t.Skipf("Original bundle not found: %v", err)
+	}
+	if err := origBundle.Validate(); err != nil {
+		t.Skipf("Relocation only applies to full custom bundles; resolved OpenSSH is a system installation: %v", err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "stui-relocated-*")

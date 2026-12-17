@@ -51,6 +51,7 @@ func New(rootDir string) *Bundle {
 // 1. STUI_HOME environment variable
 // 2. Relative to the executable (e.g. <exe_dir>/openssh, <exe_dir>/../libexec/openssh, <exe_dir>/../Resources/openssh)
 // 3. Current working directory fallbacks for development (e.g. ./build/openssh)
+// 4. System OpenSSH (e.g. Homebrew's keg-only openssh or macOS /usr/bin)
 func Find() (*Bundle, error) {
 	// 1. STUI_HOME override
 	if stuiHome := os.Getenv("STUI_HOME"); stuiHome != "" {
@@ -117,7 +118,23 @@ func Find() (*Bundle, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("could not locate bundled OpenSSH (set STUI_HOME to override)")
+	// 4. System OpenSSH installations (e.g. Homebrew's keg-only openssh or
+	// the macOS built-in ssh in /usr). These don't ship the full bundle
+	// layout (helpers/licenses), so they get a relaxed check.
+	systemCandidates := []string{
+		"/opt/homebrew/opt/openssh",
+		"/usr/local/opt/openssh",
+		"/usr",
+	}
+	for _, c := range systemCandidates {
+		b := New(c)
+		if err := b.ValidateSystem(); err == nil {
+			log.Printf("[bundle] Located system OpenSSH at %s", b.Root())
+			return b, nil
+		}
+	}
+
+	return nil, fmt.Errorf("could not locate bundled or system OpenSSH (set STUI_HOME to override)")
 }
 
 // Root returns the bundle's root directory path.
@@ -233,6 +250,25 @@ func (b *Bundle) LicensePath(name string) (string, error) {
 		return "", fmt.Errorf("license %q not found in bundle: %s", name, p)
 	}
 	return p, nil
+}
+
+// ValidateSystem checks that a directory looks like a system OpenSSH
+// installation: the required client binaries must exist under bin/ (or the
+// root itself). Helpers and license files are optional, since Homebrew and
+// macOS system OpenSSH don't follow the full bundle layout.
+func (b *Bundle) ValidateSystem() error {
+	for _, bin := range RequiredBinaries {
+		p1 := filepath.Join(b.rootDir, "bin", bin)
+		if fi, err := os.Stat(p1); err == nil && !fi.IsDir() {
+			continue
+		}
+		p2 := filepath.Join(b.rootDir, bin)
+		if fi, err := os.Stat(p2); err == nil && !fi.IsDir() {
+			continue
+		}
+		return fmt.Errorf("missing required binary %s under %s", bin, b.rootDir)
+	}
+	return nil
 }
 
 // Validate checks that all required binaries, helpers, and licenses exist in the bundle.

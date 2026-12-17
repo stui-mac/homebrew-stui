@@ -1,8 +1,14 @@
 class Stui < Formula
-  desc "Custom Terminal SSH/SFTP Client with isolated OpenSSH & FIDO2/YubiKey support"
+  desc "Terminal SSH/SFTP client with FIDO2/YubiKey support"
   homepage "https://github.com/noel/stui"
   version "0.2.6"
   license "Apache-2.0"
+
+  head "https://github.com/noel/stui.git", branch: "main"
+
+  depends_on "go" => :build if build.head?
+  depends_on :macos
+  depends_on "openssh"
 
   on_macos do
     on_arm do
@@ -11,45 +17,30 @@ class Stui < Formula
     end
   end
 
-  head "https://github.com/noel/stui.git", branch: "main"
-
-  depends_on :macos
-  depends_on "cmake" => :build if build.head?
-  depends_on "go" => :build if build.head?
-  depends_on "pkg-config" => :build if build.head?
-
   def install
     if build.head?
-      # Build isolated OpenSSH bundle with static zlib, OpenSSL, libcbor, libfido2
-      system "sh", "build-stui.sh"
-
-      # Build stui Go binary
+      # Build stui Go binary; OpenSSH comes from the "openssh" dependency
       system "go", "build", *std_go_args(ldflags: "-s -w -X main.Version=v#{version}"), "./cmd/stui"
-
-      # Install bundled OpenSSH in libexec to avoid polluting global PATH
-      (libexec/"openssh").install Dir["build/openssh/*"]
     else
       # Install pre-compiled binary
       bin.install "bin/stui"
-
-      # Install private OpenSSH bundle in libexec
-      (libexec/"openssh").install Dir["libexec/openssh/*"]
     end
   end
 
   def caveats
     <<~EOS
-      stui bundles its own statically linked OpenSSH in:
-        #{opt_libexec}/openssh
+      stui uses the OpenSSH client from the "openssh" dependency
+      (#{formula_opt_bin("openssh")}/ssh).
 
-      It does NOT overwrite or shadow Apple's system /usr/bin/ssh.
+      Homebrew's openssh is keg-only, so it does not shadow or replace
+      Apple's system /usr/bin/ssh. To make stui prefer Homebrew's ssh
+      (e.g. for FIDO2/YubiKey support), put it first on your PATH:
+        export PATH="#{formula_opt_bin("openssh")}:$PATH"
     EOS
   end
 
   test do
     assert_match "stui", shell_output("#{bin}/stui --version")
-    assert_predicate libexec/"openssh/bin/ssh", :exist?
-    assert_predicate libexec/"openssh/libexec/ssh-sk-helper", :exist?
-    assert_predicate libexec/"openssh/share/licenses/OpenSSH-LICENCE", :exist?
+    assert_match "OpenSSH", shell_output("#{formula_opt_bin("openssh")}/ssh -V 2>&1")
   end
 end

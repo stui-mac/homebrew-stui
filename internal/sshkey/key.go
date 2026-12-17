@@ -697,6 +697,8 @@ func resolveBinaryAndEnv(binaryName string, bundleBinDir string) (string, []stri
 		if !hasSKHelper {
 			for _, helperCand := range []string{
 				"build/openssh/libexec/ssh-sk-helper",
+				"/opt/homebrew/opt/openssh/libexec/ssh-sk-helper",
+				"/usr/local/opt/openssh/libexec/ssh-sk-helper",
 				"/opt/homebrew/libexec/ssh-sk-helper",
 				"/usr/local/libexec/ssh-sk-helper",
 				"/usr/lib/ssh/ssh-sk-helper",
