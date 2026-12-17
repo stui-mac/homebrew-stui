@@ -1024,10 +1024,78 @@ func (m *AppModel) handleMouseMsg(msg tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 	}
+	// Left-clicks on the host-list screen act directly on the row under the
+	// pointer, mirroring the keyboard bindings of the active tab: a host row
+	// connects, a key row opens the public-key viewer. The header occupies
+	// row 0, so the host-list view starts at row 1.
+	if m.ActiveScreen == ScreenHostList &&
+		msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		if host, ok := m.HostList.HostAtPoint(msg.Y - 1); ok {
+			log.Printf("[app] mouse-clicked host %q on host list, connecting", host.Alias)
+			cmds, _ := m.handleConnectMsg(hostlist.ConnectMsg{Host: host})
+			return tea.Batch(cmds...)
+		}
+		if key, ok := m.HostList.KeyAtPoint(msg.Y - 1); ok {
+			log.Printf("[app] mouse-clicked key %q on keys list, opening viewer", key.Path)
+			m.HostList.OpenViewKeyDialogFor(key)
+			return nil
+		}
+	}
+
+	// Left-click on an action button of the session hub dashboard — the pane
+	// shown once the master connection is up — runs that operation, mirroring
+	// the keyboard hotkeys. The header occupies row 0, so the hub view starts
+	// at row 1.
+	if m.ActiveScreen == ScreenSessionHub && m.sessionHubDashboardVisible() &&
+		msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		hub := &m.SessionHub
+		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
+			hub = &sess.SessionHub
+		}
+		if cmd, ok := hub.ClickActionAt(msg.X, msg.Y-1); ok {
+			log.Printf("[app] mouse-clicked session hub action button")
+			return cmd
+		}
+	}
+
+	// Left-clicks in the SFTP dual-pane manager act on the item under the
+	// pointer: the "[ ]"/"[x]" box toggles the mark, a folder (or "..")
+	// navigates into it, files are a no-op for now. The app header occupies
+	// row 0, so the SFTP view starts at row 1.
+	if m.ActiveScreen == ScreenSFTP &&
+		msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
+			if cmd, ok := sess.SFTPView.HandleClick(msg.X, msg.Y-1); ok {
+				return cmd
+			}
+		}
+	}
+
 	// handleTerminalMouse operates on the receiver (pointer) and always
 	// returns m, so only its command is propagated.
 	_, cmd := m.handleTerminalMouse(msg)
 	return cmd
+}
+
+// sessionHubDashboardVisible reports whether the session hub dashboard is the
+// pane currently on screen. It mirrors the ScreenSessionHub branch of View():
+// an embedded shell, a live tmux client, the tmux menu or the tmux name dialog
+// all take the pane over from the dashboard.
+func (m *AppModel) sessionHubDashboardVisible() bool {
+	if m.tmuxMenu || m.tmuxDialog {
+		return false
+	}
+	sess, ok := m.Sessions[m.ActiveHost]
+	if !ok || sess == nil {
+		return true
+	}
+	if m.ActiveTabType == TabTypeSSHShell && sess.Shell != nil && !sess.Shell.Exited() {
+		return false
+	}
+	if m.ActiveTabType == TabTypeTmux && sess.Tmux != nil && !sess.Tmux.Exited() {
+		return false
+	}
+	return true
 }
 
 // handleKeyMsg routes keyboard input. The bool reports whether the key was

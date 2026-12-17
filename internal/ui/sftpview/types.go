@@ -31,6 +31,7 @@ const (
 	ModalRename
 	ModalDeleteConfirm
 	ModalChmod
+	ModalChown
 	ModalError
 )
 

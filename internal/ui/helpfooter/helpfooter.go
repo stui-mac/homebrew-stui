@@ -81,6 +81,7 @@ type KeyMap struct {
 	SFTPRename key.Binding
 	SFTPDelete key.Binding
 	SFTPChmod  key.Binding
+	SFTPChown  key.Binding
 	SFTPClose  key.Binding
 
 	// SFTP refresh (re-list both panes)
@@ -136,7 +137,8 @@ func DefaultKeyMap() KeyMap {
 		SFTPNewDir: key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "mkdir")),
 		SFTPRename: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "rename")),
 		SFTPDelete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
-		SFTPChmod:  key.NewBinding(key.WithKeys("c", "m"), key.WithHelp("c/m", "chmod")),
+		SFTPChmod:  key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "chmod")),
+		SFTPChown:  key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "chown")),
 		SFTPClose:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
 
 		SFTPRefresh: key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "refresh (ls)")),
@@ -230,7 +232,7 @@ func (m Model) ShortHelp() []key.Binding {
 		}
 		return append(bindings, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help)
 	case ScreenSFTP:
-		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose}
+		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPClose}
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
@@ -348,7 +350,7 @@ func (m Model) FullHelp() [][]key.Binding {
 	case ScreenSFTP:
 		return [][]key.Binding{
 			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh},
-			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPClose},
+			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPClose},
 		}
 	case ScreenShell:
 		return [][]key.Binding{

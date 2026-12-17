@@ -62,8 +62,12 @@ func (m Model) renderPane(pane *PaneState, isActive bool, width, height int) str
 		headerStyle = activeHeaderStyle
 	}
 
-	// Header line
-	title := fmt.Sprintf(" %s: %s ", pane.Type.String(), truncateMiddle(pane.CurrentPath, width-8))
+	// Header line. The " %s: %s " template adds 9 cells around the truncated
+	// path (" Local: " is 8 cells, plus the trailing space), so the path
+	// budget is width-9; a longer title would wrap onto a second line and
+	// shift every item row below it (and the click hit-testing in
+	// HandleClick) by one.
+	title := fmt.Sprintf(" %s: %s ", pane.Type.String(), truncateMiddle(pane.CurrentPath, width-9))
 	if pane.Type == PaneRemote && m.host != "" {
 		title = fmt.Sprintf(" Remote (%s): %s ", m.host, truncateMiddle(pane.CurrentPath, width-14-len(m.host)))
 	}
@@ -235,6 +239,12 @@ func (m Model) renderModalOverlay(background string) string {
 		title := modalTitleStyle.Render("Change Permissions (octal)")
 		input := m.textInput.View()
 		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\n[Enter] Apply  [Esc] Cancel")
+		modalContent = modalBoxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, title, input, hint))
+
+	case ModalChown:
+		title := modalTitleStyle.Render("Change Ownership (user:group)")
+		input := m.textInput.View()
+		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\nuser, user:group, :group (ids or names)  •  [Enter] Apply  [Esc] Cancel")
 		modalContent = modalBoxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, title, input, hint))
 	}
 

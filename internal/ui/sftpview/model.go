@@ -3,17 +3,20 @@ package sftpview
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/pkg/sftp"
 
 	sftpclient "stui/internal/sftp/client"
@@ -347,7 +350,7 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.modal = ModalDeleteConfirm
 		return m, nil
 
-	case "c", "m":
+	case "m":
 		// Permissions / chmod modal
 		cur := m.ActivePane().CurrentItem()
 		if cur == nil || cur.IsParent {
@@ -357,6 +360,19 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.targetOp = cur.Path
 		m.textInput.SetValue(fmt.Sprintf("%#o", cur.Mode.Perm()))
 		m.textInput.Placeholder = "0755"
+		m.textInput.Focus()
+		return m, textinput.Blink
+
+	case "o":
+		// Ownership / chown modal, prefilled with the target's current owner
+		cur := m.ActivePane().CurrentItem()
+		if cur == nil || cur.IsParent {
+			return m, nil
+		}
+		m.modal = ModalChown
+		m.targetOp = cur.Path
+		m.textInput.SetValue(m.currentOwnership(m.activePane, cur.Path))
+		m.textInput.Placeholder = "user:group"
 		m.textInput.Focus()
 		return m, textinput.Blink
 
@@ -437,6 +453,15 @@ func (m Model) handleModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.modal = ModalNone
 			m.textInput.Blur()
 			return m, m.chmodCmd(m.activePane, m.targetOp, val)
+
+		case ModalChown:
+			if val == "" {
+				m.modal = ModalNone
+				return m, nil
+			}
+			m.modal = ModalNone
+			m.textInput.Blur()
+			return m, m.chownCmd(m.activePane, m.targetOp, val)
 		}
 
 	case "y", "Y":
@@ -490,6 +515,104 @@ func (m Model) visibleRows() int {
 		return 5
 	}
 	return h
+}
+
+// renderedVisibleRows returns the number of item rows renderPane shows for a
+// pane at the current size, mirroring View()'s height accounting (footer,
+// pane borders, header and column-header rows).
+func (m Model) renderedVisibleRows() int {
+	footerView := m.renderFooter()
+	footerH := 0
+	if footerView != "" {
+		footerH = lipgloss.Height(footerView)
+	}
+	paneHeight := m.height - footerH - 2
+	if paneHeight < 5 {
+		paneHeight = 5
+	}
+	rows := paneHeight - 4
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+// HandleClick processes a click inside this view at position (x, y), measured
+// in terminal cells from the top-left of View()'s output (the application
+// header row excluded), matching the on-screen layout.
+//
+// Clicking an item's "[ ]"/"[x]" mark toggles its selection; clicking a folder
+// (or the ".." entry) navigates into it; clicking a file is a no-op for now.
+// A click on an item also makes its pane active and moves the cursor there.
+// The returned command runs the resulting action (e.g. loading the new
+// directory listing), and ok reports whether the click landed on an item.
+func (m *Model) HandleClick(x, y int) (tea.Cmd, bool) {
+	if m.IsModalOpen() || m.width <= 0 || m.height <= 0 {
+		return nil, false
+	}
+
+	availW := m.width - 5 // 2 left border + 1 middle space + 2 right border
+	if availW < 20 {
+		availW = 20
+	}
+	leftW := availW / 2
+	rightW := availW - leftW
+
+	// Pick the pane by x: the left pane's rendered width includes its two
+	// border columns, followed by the one-column middle gap.
+	paneType, paneX, contentW := PaneLocal, 0, leftW
+	if x >= leftW+3 {
+		paneType, paneX, contentW = PaneRemote, leftW+3, rightW
+	}
+	// Content area of the pane: one border column on each side. Clicks on
+	// borders, the middle gap, or past the right edge belong to no item.
+	if x < paneX+1 || x >= paneX+1+contentW {
+		return nil, false
+	}
+
+	pane := m.getPane(paneType)
+	if pane.Loading || pane.Err != nil || len(pane.Items) == 0 {
+		return nil, false
+	}
+
+	// Item rows start below the pane's top border and its header plus
+	// column-header rows (see renderPane).
+	rel := y - 3
+	if rel < 0 || rel >= m.renderedVisibleRows() {
+		return nil, false
+	}
+	idx := pane.ScrollOffset + rel
+	if idx >= len(pane.Items) {
+		return nil, false
+	}
+	item := pane.Items[idx]
+
+	// Clicking an item focuses it: activate the pane and move the cursor.
+	m.activePane = paneType
+	pane.Cursor = idx
+
+	// The mark column is the first four content columns (renderColumns'
+	// mark width); clicking the "[ ]"/"[x]" box toggles the selection.
+	markStart := paneX + 1
+	if x >= markStart && x < markStart+4 && !item.IsParent {
+		if _, ok := pane.Selected[item.Path]; ok {
+			delete(pane.Selected, item.Path)
+		} else {
+			pane.Selected[item.Path] = struct{}{}
+		}
+		return nil, true
+	}
+
+	if item.IsParent {
+		return m.navigateUp(paneType), true
+	}
+	if item.IsDir {
+		return m.loadDirCmd(paneType, item.Path), true
+	}
+
+	// TODO: clicking a file does nothing for now; wire up the intended file
+	// action here later (e.g. preview or quick upload/download).
+	return nil, true
 }
 
 // loadDirCmd asynchronously reads the contents of a directory for local or remote pane.
@@ -584,6 +707,245 @@ func (m Model) chmodCmd(p PaneType, targetPath, modeStr string) tea.Cmd {
 		err = m.client.Chmod(targetPath, mode)
 		return FileOpDoneMsg{Pane: PaneRemote, Op: "Chmod", Path: targetPath, Err: err}
 	}
+}
+
+// nameForID returns the first name mapped to id, or "" when the tables hold
+// no such entry. Map iteration makes the pick arbitrary among uid/gid aliases.
+func nameForID(table map[string]int, id int) string {
+	for name, candidate := range table {
+		if candidate == id {
+			return name
+		}
+	}
+	return ""
+}
+
+// nameTables loads the user and group name tables of the target system,
+// ignoring read failures: callers fall back to numeric ids for whatever is
+// missing.
+func (m Model) nameTables(p PaneType) (users, groups map[string]int) {
+	if data, err := m.readSystemFile(p, "/etc/passwd"); err == nil {
+		users = parsePasswdTable(data)
+	}
+	if data, err := m.readSystemFile(p, "/etc/group"); err == nil {
+		groups = parseGroupTable(data)
+	}
+	return users, groups
+}
+
+// currentOwnership builds a best-effort "user:group" prefill for the chown
+// modal from the target's current owner. Names are resolved via the target
+// system's passwd/group tables; ids without a matching name fall back to
+// their numeric form, and the prefill is empty when the owner cannot be
+// determined at all.
+func (m Model) currentOwnership(p PaneType, targetPath string) string {
+	uid, gid, err := m.statOwnerIDs(p, targetPath)
+	if err != nil || uid < 0 || gid < 0 {
+		return ""
+	}
+
+	users, groups := m.nameTables(p)
+	userPart := nameForID(users, uid)
+	if userPart == "" {
+		userPart = strconv.Itoa(uid)
+	}
+	groupPart := nameForID(groups, gid)
+	if groupPart == "" {
+		groupPart = strconv.Itoa(gid)
+	}
+	return userPart + ":" + groupPart
+}
+
+// statOwnerIDs returns the numeric owner ids of a path on the target system.
+func (m Model) statOwnerIDs(p PaneType, targetPath string) (uid, gid int, err error) {
+	if p == PaneLocal {
+		st, err := os.Lstat(targetPath)
+		if err != nil {
+			return 0, 0, err
+		}
+		stt, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, 0, fmt.Errorf("platform does not report file owners")
+		}
+		return int(stt.Uid), int(stt.Gid), nil
+	}
+
+	if m.client == nil {
+		return 0, 0, sftpclient.ErrConnectionLost
+	}
+	info, err := m.client.Stat(targetPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	// pkg/sftp exposes the raw STAT attributes (including UID/GID) through
+	// os.FileInfo.Sys().
+	if fs, ok := info.Sys().(*sftp.FileStat); ok {
+		return int(fs.UID), int(fs.GID), nil
+	}
+	return 0, 0, fmt.Errorf("server does not report file owners")
+}
+
+// chownCmd changes the ownership of a target path. The spec is "user",
+// ":group", "user" or "user:group"; each side may be a numeric id or a name
+// resolved against the target system's passwd/group databases. Sides left
+// empty are sent as -1, which os.Chown ignores and OpenSSH's SFTP server
+// treats as "leave unchanged".
+func (m Model) chownCmd(p PaneType, targetPath, spec string) tea.Cmd {
+	return func() tea.Msg {
+		users, groups, err := m.ownershipDatabases(p, spec)
+		if err != nil {
+			return FileOpDoneMsg{Pane: p, Op: "Chown", Path: targetPath, Err: err}
+		}
+		uid, gid, err := parseOwnership(spec, users, groups)
+		if err != nil {
+			return FileOpDoneMsg{Pane: p, Op: "Chown", Path: targetPath, Err: err}
+		}
+
+		if p == PaneLocal {
+			err = os.Chown(targetPath, uid, gid)
+			return FileOpDoneMsg{Pane: PaneLocal, Op: "Chown", Path: targetPath, Err: err}
+		}
+
+		if m.client == nil {
+			return FileOpDoneMsg{Pane: PaneRemote, Op: "Chown", Err: sftpclient.ErrConnectionLost}
+		}
+
+		err = m.client.Chown(targetPath, uid, gid)
+		return FileOpDoneMsg{Pane: PaneRemote, Op: "Chown", Path: targetPath, Err: err}
+	}
+}
+
+// ownershipDatabases loads the user and group name tables of the target
+// system, but only for sides of the spec that actually contain names needing
+// lookup; numeric-only specs skip reading /etc/passwd and /etc/group.
+func (m Model) ownershipDatabases(p PaneType, spec string) (users, groups map[string]int, err error) {
+	userPart, groupPart, _ := strings.Cut(strings.TrimSpace(spec), ":")
+	needsLookup := func(part string) bool { return part != "" && !isNumericID(part) }
+	if !needsLookup(userPart) && !needsLookup(groupPart) {
+		return nil, nil, nil
+	}
+
+	if needsLookup(userPart) {
+		data, err := m.readSystemFile(p, "/etc/passwd")
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read /etc/passwd: %w", err)
+		}
+		users = parsePasswdTable(data)
+	}
+	if needsLookup(groupPart) {
+		data, err := m.readSystemFile(p, "/etc/group")
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read /etc/group: %w", err)
+		}
+		groups = parseGroupTable(data)
+	}
+	return users, groups, nil
+}
+
+// readSystemFile reads a file from the target system: directly from disk for
+// the local pane, over SFTP for the remote pane.
+func (m Model) readSystemFile(p PaneType, path string) ([]byte, error) {
+	if p == PaneLocal {
+		return os.ReadFile(path)
+	}
+	if m.client == nil {
+		return nil, sftpclient.ErrConnectionLost
+	}
+	f, err := m.client.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// parseOwnership resolves a "user:group" spec to numeric ids. Either side may
+// be empty (-1, leave unchanged) or a numeric id; names are looked up in the
+// passwd/group tables.
+func parseOwnership(spec string, users, groups map[string]int) (uid, gid int, err error) {
+	userPart, groupPart, _ := strings.Cut(strings.TrimSpace(spec), ":")
+	if strings.Contains(groupPart, ":") {
+		return 0, 0, fmt.Errorf("invalid ownership %q: expected user:group", spec)
+	}
+	if userPart == "" && groupPart == "" {
+		return 0, 0, fmt.Errorf("invalid ownership %q: nothing to change", spec)
+	}
+
+	uid, err = resolveIDPart(userPart, users, "user")
+	if err != nil {
+		return 0, 0, err
+	}
+	gid, err = resolveIDPart(groupPart, groups, "group")
+	if err != nil {
+		return 0, 0, err
+	}
+	return uid, gid, nil
+}
+
+// resolveIDPart resolves one side of an ownership spec: empty means "leave
+// unchanged" (-1), digits are taken as a numeric id, anything else is looked
+// up in the name table.
+func resolveIDPart(part string, table map[string]int, kind string) (int, error) {
+	if part == "" {
+		return -1, nil
+	}
+	if strings.HasPrefix(part, "-") {
+		return 0, fmt.Errorf("invalid %s id %q", kind, part)
+	}
+	if isNumericID(part) {
+		id, err := strconv.Atoi(part)
+		if err != nil || id < 0 {
+			return 0, fmt.Errorf("invalid %s id %q", kind, part)
+		}
+		return id, nil
+	}
+	id, ok := table[part]
+	if !ok {
+		return 0, fmt.Errorf("unknown %s %q", kind, part)
+	}
+	return id, nil
+}
+
+func isNumericID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parsePasswdTable builds a "name -> uid" map from /etc/passwd contents
+// ("name:passwd:uid:...").
+func parsePasswdTable(data []byte) map[string]int {
+	return parseIDTable(data, 2)
+}
+
+// parseGroupTable builds a "name -> gid" map from /etc/group contents.
+func parseGroupTable(data []byte) map[string]int {
+	return parseIDTable(data, 2)
+}
+
+// parseIDTable parses passwd/group-style "name:...:id:..." lines into a map.
+func parseIDTable(data []byte, idField int) map[string]int {
+	table := make(map[string]int)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) <= idField {
+			continue
+		}
+		if id, err := strconv.Atoi(fields[idField]); err == nil {
+			table[fields[0]] = id
+		}
+	}
+	return table
 }
 
 // deleteSelectedCmd removes the selected items (or item under cursor).

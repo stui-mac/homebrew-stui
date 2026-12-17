@@ -168,6 +168,96 @@ func (m Model) IsDialogOpen() bool {
 	return m.activeDialog != DialogNone
 }
 
+// itemIndexAt maps a click y coordinate inside a rendered bubbles list view
+// to an index into the list's visible items. The y origin is the top of the
+// list's own View(); itemHeight is the delegate's per-item line count.
+// Returns false when y lands on list chrome (filter prompt, status bar) or
+// empty space below the last item of the page.
+func itemIndexAt(l list.Model, itemHeight int, y int) (int, bool) {
+	// bubbles/list chrome above the first item: the (empty) title section is
+	// one line, replaced by the two-line filter prompt while filtering; the
+	// status bar always renders two lines (text + bottom padding).
+	if l.FilterState() == list.Filtering {
+		y -= 2
+	} else {
+		y--
+	}
+	y -= 2
+	if y < 0 {
+		return 0, false
+	}
+
+	items := l.VisibleItems()
+	if len(items) == 0 {
+		return 0, false
+	}
+
+	// Items are contiguous blocks of itemHeight lines (no spacing) starting
+	// at the top of the current page.
+	start, end := l.Paginator.GetSliceBounds(len(items))
+	idx := start + y/itemHeight
+	if idx < start || idx >= end {
+		return 0, false
+	}
+	return idx, true
+}
+
+// HostAtPoint maps a click position to the host row under the pointer. The
+// y coordinate is measured in terminal cells from the top of this component's
+// rendered view (the application header row excluded), matching View()'s
+// layout. The bool reports whether the click landed on a host row; clicks on
+// chrome (banner, filter prompt, status bar) or empty space report false.
+func (m Model) HostAtPoint(y int) (sshconfig.HostEntry, bool) {
+	if m.activeTab != TabHosts || m.activeDialog != DialogNone {
+		return sshconfig.HostEntry{}, false
+	}
+
+	// Warning banner occupies one line above the list.
+	if len(m.warnings) > 0 {
+		y--
+	}
+
+	idx, ok := itemIndexAt(m.hostList, HostDelegate{}.Height(), y)
+	if !ok {
+		return sshconfig.HostEntry{}, false
+	}
+	item, ok := m.hostList.VisibleItems()[idx].(HostItem)
+	if !ok {
+		return sshconfig.HostEntry{}, false
+	}
+	return item.Host, true
+}
+
+// KeyAtPoint maps a click position to the SSH key row under the pointer, with
+// the same coordinate conventions as HostAtPoint. The bool reports whether the
+// click landed on a key row.
+func (m Model) KeyAtPoint(y int) (sshkey.SSHKey, bool) {
+	if m.activeTab != TabKeys || m.activeDialog != DialogNone {
+		return sshkey.SSHKey{}, false
+	}
+
+	if len(m.warnings) > 0 {
+		y--
+	}
+
+	idx, ok := itemIndexAt(m.keyList, KeyDelegate{}.Height(), y)
+	if !ok {
+		return sshkey.SSHKey{}, false
+	}
+	item, ok := m.keyList.VisibleItems()[idx].(KeyItem)
+	if !ok {
+		return sshkey.SSHKey{}, false
+	}
+	return item.Key, true
+}
+
+// OpenViewKeyDialogFor opens the public-key viewer for key, mirroring the
+// "v"/"p"/enter keybinding on the Keys tab. It backs click-to-view.
+func (m *Model) OpenViewKeyDialogFor(key sshkey.SSHKey) {
+	m.viewKeyDialog = NewViewKeyDialog(key)
+	m.activeDialog = DialogViewKey
+}
+
 // IsFiltering returns true if either host or key list search filter is currently active.
 func (m Model) IsFiltering() bool {
 	if m.activeTab == TabHosts {

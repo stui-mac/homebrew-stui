@@ -236,7 +236,7 @@ func TestModalWorkflows(t *testing.T) {
 			break
 		}
 	}
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
 	if m.modal != ModalChmod {
 		t.Fatalf("expected modal = ModalChmod, got %v", m.modal)
 	}

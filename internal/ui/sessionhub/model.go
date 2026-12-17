@@ -257,11 +257,76 @@ func (m Model) triggerButton(btn ActionButton) tea.Cmd {
 	return nil
 }
 
-// View renders the session hub dashboard.
-func (m Model) View() string {
-	var b strings.Builder
+// ActionAtPoint maps a click position to the action button under the pointer.
+// The x and y coordinates are measured in terminal cells from the top-left of
+// this pane's View() output (the application header row excluded). The bool
+// reports whether the click landed on a button; clicks on the summary card,
+// hints, or empty space report false.
+func (m Model) ActionAtPoint(x, y int) (ActionButton, bool) {
+	defs := m.actionButtonDefs()
+	if len(defs) == 0 {
+		return 0, false
+	}
 
-	// Host Summary Card
+	// Anchor on the rendered view instead of recomputing the card/header
+	// margins: the first button's label sits on the middle line of the first
+	// button row, so the block starts exactly one line above it.
+	labelLine := -1
+	for i, l := range strings.Split(m.View(), "\n") {
+		if strings.Contains(l, defs[0].label) {
+			labelLine = i
+			break
+		}
+	}
+	if labelLine < 0 {
+		return 0, false
+	}
+	rel := y - (labelLine - 1)
+	if rel < 0 {
+		return 0, false
+	}
+
+	// Row packing mirrors View(): one wide row, pairs, or a single column.
+	perRow := 1
+	switch {
+	case m.Width >= 90:
+		perRow = len(defs)
+	case m.Width >= 50:
+		perRow = 2
+	}
+	row := rel / buttonHeight
+	if row < 0 || row*perRow >= len(defs) {
+		return 0, false
+	}
+
+	offset := 0
+	end := min(row*perRow+perRow, len(defs))
+	for _, d := range defs[row*perRow : end] {
+		// lipgloss.Width already includes the button's one-cell right
+		// margin; the margin cell is dead space, only the box itself hits.
+		w := lipgloss.Width(m.renderButton(d.btn, d.label, d.color))
+		if x >= offset && x < offset+w-1 {
+			return d.btn, true
+		}
+		offset += w
+	}
+	return 0, false
+}
+
+// ClickActionAt triggers the action button under a click position. Like the
+// keyboard hotkeys it also moves the active-button highlight, and returns the
+// command that runs the action (with ok == false when the click missed).
+func (m *Model) ClickActionAt(x, y int) (tea.Cmd, bool) {
+	btn, ok := m.ActionAtPoint(x, y)
+	if !ok {
+		return nil, false
+	}
+	m.ActiveButton = btn
+	return m.triggerButton(btn), true
+}
+
+// summaryCard renders the host summary card at the top of the dashboard.
+func (m Model) summaryCard() string {
 	var cardContent strings.Builder
 
 	// Target alias & hostname
@@ -320,7 +385,41 @@ func (m Model) View() string {
 	for i, l := range lines {
 		lines[i] = ansi.Truncate(l, contentWidth, "…")
 	}
-	b.WriteString(cardStyle.Width(cardWidth).Render(strings.Join(lines, "\n")))
+	return cardStyle.Width(cardWidth).Render(strings.Join(lines, "\n"))
+}
+
+// actionButtonDef describes one rendered action button.
+type actionButtonDef struct {
+	btn   ActionButton
+	label string
+	color lipgloss.Color
+}
+
+// actionButtonDefs returns the action buttons in render order. The tmux entry
+// is omitted when the host provides no tmux.
+func (m Model) actionButtonDefs() []actionButtonDef {
+	defs := []actionButtonDef{
+		{ButtonShell, "[S] Shell", theme.ColorGreen},
+		{ButtonSFTP, "[F] SFTP", theme.ColorBlue},
+	}
+	if m.TmuxSupported {
+		defs = append(defs, actionButtonDef{ButtonTmux, "[T] tmux", theme.ColorYellow})
+	}
+	return append(defs,
+		actionButtonDef{ButtonDisconnect, "[D] Disconnect", theme.ColorRed},
+		actionButtonDef{ButtonBack, "[B] Hosts", theme.ColorMuted},
+	)
+}
+
+// buttonHeight is the rendered height of an action button: one line of
+// content plus the rounded top and bottom borders.
+const buttonHeight = 3
+
+// View renders the session hub dashboard.
+func (m Model) View() string {
+	var b strings.Builder
+
+	b.WriteString(m.summaryCard())
 	b.WriteString("\n\n")
 
 	// Actions section
@@ -328,17 +427,11 @@ func (m Model) View() string {
 	b.WriteString("\n")
 
 	// Action buttons
-	buttons := []string{
-		m.renderButton(ButtonShell, "[S] Shell", theme.ColorGreen),
-		m.renderButton(ButtonSFTP, "[F] SFTP", theme.ColorBlue),
+	defs := m.actionButtonDefs()
+	buttons := make([]string, len(defs))
+	for i, d := range defs {
+		buttons[i] = m.renderButton(d.btn, d.label, d.color)
 	}
-	if m.TmuxSupported {
-		buttons = append(buttons, m.renderButton(ButtonTmux, "[T] tmux", theme.ColorYellow))
-	}
-	buttons = append(buttons,
-		m.renderButton(ButtonDisconnect, "[D] Disconnect", theme.ColorRed),
-		m.renderButton(ButtonBack, "[B] Hosts", theme.ColorMuted),
-	)
 
 	var buttonsBlock string
 	if m.Width >= 90 {
@@ -364,7 +457,7 @@ func (m Model) View() string {
 	if m.TmuxSupported {
 		hotkeys = "[S/F/T/D/B]"
 	}
-	b.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).MaxWidth(m.Width).Render("Use [Tab/Shift+Tab] or [←/→] to select actions, [Enter] or hotkeys " + hotkeys + " to execute."))
+	b.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).MaxWidth(m.Width).Render("Use [Tab/Shift+Tab] or [←/→] to select actions, [Enter] or hotkeys " + hotkeys + " to execute, or click a button."))
 
 	return b.String()
 }
