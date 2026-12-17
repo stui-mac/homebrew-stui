@@ -365,7 +365,7 @@ func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	// session switcher bar.
 	originY := 1
 	if m.ActiveTabType == TabTypeTmux {
-		originY += 1
+		originY = tmuxBarRow + 1
 	}
 	x, y := msg.X, msg.Y-originY
 	if y < 0 {
@@ -1894,6 +1894,35 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
+		// Left-click on the header row (y == 0) activates the tab beneath the
+		// pointer. The header is never part of the embedded terminal pane
+		// (which starts below it), so the event does not fall through.
+		if msg.Y == 0 && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if tab, ok := m.headerTabAt(msg.X); ok && !tab.IsActive {
+				log.Printf("[app] mouse-selected tab %d (%s) on host %q", tab.Index, tab.Title, m.ActiveHost)
+				return m, m.SwitchToTab(tab)
+			}
+			return m, nil
+		}
+		// Left-click on the tmux session bar (the row directly below the
+		// header on the tmux tab) attaches the embedded client to the clicked
+		// session. The terminal pane starts below the bar, so the event never
+		// falls through.
+		if m.ActiveTabType == TabTypeTmux && msg.Y == tmuxBarRow &&
+			msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if !m.tmuxMenu && !m.tmuxDialog {
+				if sess := m.Sessions[m.ActiveHost]; sess != nil && sess.Tmux != nil {
+					if name, ok := m.tmuxBarSessionAt(sess, msg.X); ok && name != sess.TmuxCurrent {
+						log.Printf("[app] mouse-attached to tmux session %q on host %q", name, sess.Host.Alias)
+						return m, tea.Batch(
+							shellrunner.SwitchTmuxSession(sess.MasterSession, m.bundlePath(), name),
+							m.listenShellCmd(sess.Tmux),
+						)
+					}
+				}
+				return m, nil
+			}
+		}
 		return m.handleTerminalMouse(msg)
 
 	case tea.KeyMsg:
@@ -2188,20 +2217,38 @@ func (m *AppModel) View() string {
 	return b.String()
 }
 
+// tmuxBarRow is the screen row of the tmux session switcher bar on the tmux
+// tab: the header occupies row 0, the bar row tmuxBarRow, and the embedded
+// terminal starts below the bar.
+const tmuxBarRow = 1
+
 // renderTmuxBar renders the tmux session switcher row shown above the
 // embedded terminal in the tmux tab.
 func (m *AppModel) renderTmuxBar(sess *ServerSession) string {
-	names := sess.TmuxSessions
-	if len(names) == 0 {
-		// List not loaded yet: show the session the client attached to.
-		current := sess.TmuxCurrent
-		if current == "" {
-			current = shell.TmuxSessionName
-		}
-		names = []string{current}
+	row := lipgloss.JoinHorizontal(lipgloss.Center, m.tmuxBarSegments(sess)...)
+	return lipgloss.NewStyle().MaxWidth(m.Width).Render(row)
+}
+
+// tmuxBarNames returns the session names shown in the switcher bar, falling
+// back to the attached session when the list has not loaded yet.
+func tmuxBarNames(sess *ServerSession) []string {
+	if len(sess.TmuxSessions) > 0 {
+		return sess.TmuxSessions
 	}
+	current := sess.TmuxCurrent
+	if current == "" {
+		current = shell.TmuxSessionName
+	}
+	return []string{current}
+}
+
+// tmuxBarSegments renders one styled button segment per tmux session. The
+// segments are shared by renderTmuxBar (drawing the bar) and
+// tmuxBarSessionAt (mouse hit testing), so the geometry can never drift out
+// of sync with what is on screen.
+func (m *AppModel) tmuxBarSegments(sess *ServerSession) []string {
 	var parts []string
-	for _, name := range names {
+	for _, name := range tmuxBarNames(sess) {
 		label := fmt.Sprintf(" %s ", name)
 		if name == sess.TmuxCurrent {
 			parts = append(parts, theme.ActiveActionButtonStyle.Render(label))
@@ -2209,8 +2256,24 @@ func (m *AppModel) renderTmuxBar(sess *ServerSession) string {
 			parts = append(parts, theme.ActionButtonStyle.Render(label))
 		}
 	}
-	row := lipgloss.JoinHorizontal(lipgloss.Center, parts...)
-	return lipgloss.NewStyle().MaxWidth(m.Width).Render(row)
+	return parts
+}
+
+// tmuxBarSessionAt maps an x coordinate on the tmux session bar row to the
+// session name rendered underneath it. Clicks landing on a button's
+// 1-column right margin (or past the last button) miss the hit.
+func (m *AppModel) tmuxBarSessionAt(sess *ServerSession, x int) (string, bool) {
+	names := tmuxBarNames(sess)
+	segments := m.tmuxBarSegments(sess)
+	offset := 0
+	for i, seg := range segments {
+		width := lipgloss.Width(seg)
+		if x >= offset && x < offset+width-1 { // -1 skips the trailing right-margin column
+			return names[i], true
+		}
+		offset += width
+	}
+	return "", false
 }
 
 // renderTmuxMenu renders the centered tmux session picker (F5): a vertical
@@ -2288,17 +2351,41 @@ func (m *AppModel) renderTmuxNameDialog() string {
 
 func (m *AppModel) renderHeader() string {
 	// Render Tab Navigation Bar
-	tabs := m.Tabs()
-	var renderedTabs []string
-	for _, tab := range tabs {
+	return lipgloss.JoinHorizontal(lipgloss.Center, m.tabHeaderSegments()...)
+}
+
+// tabHeaderSegments renders one styled button segment per tab. The segments
+// are shared by renderHeader (drawing the bar) and headerTabAt (mouse hit
+// testing), so the geometry can never drift out of sync with what is on
+// screen.
+func (m *AppModel) tabHeaderSegments() []string {
+	var segments []string
+	for _, tab := range m.Tabs() {
 		label := fmt.Sprintf(" %d: %s ", tab.Index, tab.Title)
 		if tab.IsActive {
-			renderedTabs = append(renderedTabs, theme.ActiveActionButtonStyle.Render(label))
+			segments = append(segments, theme.ActiveActionButtonStyle.Render(label))
 		} else {
-			renderedTabs = append(renderedTabs, theme.ActionButtonStyle.Render(label))
+			segments = append(segments, theme.ActionButtonStyle.Render(label))
 		}
 	}
-	return lipgloss.JoinHorizontal(lipgloss.Center, renderedTabs...)
+	return segments
+}
+
+// headerTabAt maps an x coordinate on the header row (y == 0) to the tab
+// rendered underneath it. Each tab button carries a 1-column right margin;
+// clicks landing on that margin (or past the last tab) miss the hit.
+func (m *AppModel) headerTabAt(x int) (ScreenTab, bool) {
+	tabs := m.Tabs()
+	segments := m.tabHeaderSegments()
+	offset := 0
+	for i, seg := range segments {
+		width := lipgloss.Width(seg)
+		if x >= offset && x < offset+width-1 { // -1 skips the trailing right-margin column
+			return tabs[i], true
+		}
+		offset += width
+	}
+	return ScreenTab{}, false
 }
 
 func (m *AppModel) renderFooter() string {
