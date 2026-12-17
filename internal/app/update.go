@@ -138,6 +138,9 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case shellrunner.TerminalOutputMsg:
 		cmds = append(cmds, m.handleTerminalOutputMsg(msg)...)
 
+	case shellrunner.ClipboardCopyMsg:
+		cmds = append(cmds, m.handleClipboardCopyMsg(msg))
+
 	case shellrunner.TerminalExitedMsg:
 		cmds = append(cmds, m.handleTerminalExitedMsg(msg)...)
 
@@ -807,6 +810,32 @@ func (m *AppModel) handleTmuxAvailableMsg(msg shellrunner.TmuxAvailableMsg) []te
 func (m *AppModel) handleTerminalOutputMsg(msg shellrunner.TerminalOutputMsg) []tea.Cmd {
 	// Terminal content changed; the next View render picks it up.
 	return []tea.Cmd{m.listenTerminalEvents(msg.Term)}
+}
+
+// handleClipboardCopyMsg copies text captured from an OSC 52 sequence emitted
+// by an embedded terminal program (tmux copies completed mouse selections
+// this way) to the local clipboard and re-registers the terminal's event
+// listener.
+func (m *AppModel) handleClipboardCopyMsg(msg shellrunner.ClipboardCopyMsg) tea.Cmd {
+	var listen tea.Cmd
+	if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
+		for _, sh := range []*shellrunner.EmbeddedShell{sess.Tmux, sess.Shell} {
+			if sh != nil && !sh.Exited() {
+				listen = m.listenShellCmd(sh)
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(msg.Text) == "" {
+		return listen
+	}
+	if err := shellrunner.CopyTextToClipboard(msg.Text); err != nil {
+		log.Printf("[app] OSC 52 clipboard copy failed on host %q: %v", msg.Host, err)
+		return tea.Batch(listen, m.setToast(err.Error(), true, 2*time.Second))
+	}
+	log.Printf("[app] OSC 52 mouse-copied %d chars from tmux on host %q", len([]rune(msg.Text)), msg.Host)
+	cmd := m.setToast(fmt.Sprintf("Copied %d characters to clipboard", len([]rune(msg.Text))), false, 2*time.Second)
+	return tea.Batch(listen, cmd)
 }
 
 func (m *AppModel) handleTerminalExitedMsg(msg shellrunner.TerminalExitedMsg) []tea.Cmd {

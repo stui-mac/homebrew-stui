@@ -2,6 +2,7 @@ package shellrunner
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -39,6 +40,14 @@ type TerminalExitedMsg struct {
 	Detached bool
 }
 
+// ClipboardCopyMsg carries text captured from an OSC 52 clipboard sequence
+// emitted by the attached program (tmux copies completed mouse selections
+// this way). Consumers copy the text to the local clipboard.
+type ClipboardCopyMsg struct {
+	Host string
+	Text string
+}
+
 // EmbeddedTerminal is a PTY-backed terminal view: it drains the master side of
 // a PTY into a VT emulator (charmbracelet/x/vt), renders the emulated screen
 // and forwards keyboard input back to the attached process.
@@ -60,16 +69,24 @@ type EmbeddedTerminal struct {
 	stopRead  bool // set by Close: the read loop winds down and closes the master fd
 	observer  func([]byte)
 
-	// Mouse text selection: inclusive cell coordinates of the drag anchor
-	// (selX0/selY0) and its current end (selX1/selY1). Guarded by mu.
+	// Mouse text selection: inclusive cell columns of the drag anchor
+	// (selX0/selDY0) and its current end (selX1/selDY1). Rows are stored as
+	// the distance from the bottom of the merged (scrollback + live screen)
+	// buffer, so a mark stays glued to its text even while new output pushes
+	// it upward. Guarded by mu.
 	// The mark is transient: it only exists while dragging and is cleared
 	// on release, so a stale highlight can never linger over the screen.
 	hasSelection bool
 	selecting    bool
 	selX0        int
-	selY0        int
+	selDY0       int
 	selX1        int
-	selY1        int
+	selDY1       int
+
+	// scrollUp is the number of lines the viewport is scrolled back from the
+	// bottom of the merged (scrollback + live screen) buffer. 0 pins the view
+	// to live output. Guarded by mu.
+	scrollUp int
 
 	events chan tea.Msg
 }
@@ -238,6 +255,24 @@ func (t *EmbeddedTerminal) Events() <-chan tea.Msg {
 	return t.events
 }
 
+// pushEvent delivers a message that must not be dropped (unlike coalesced
+// output notifications): if the channel is full it evicts one pending
+// notification and retries once.
+func (t *EmbeddedTerminal) pushEvent(msg tea.Msg) {
+	select {
+	case t.events <- msg:
+	default:
+		select {
+		case <-t.events:
+		default:
+		}
+		select {
+		case t.events <- msg:
+		default:
+		}
+	}
+}
+
 // Exited reports whether the attached process has terminated (or the PTY
 // reached EOF).
 func (t *EmbeddedTerminal) Exited() bool {
@@ -270,7 +305,8 @@ func (t *EmbeddedTerminal) Detached() bool {
 
 // WriteInput sends raw bytes to the attached process via the PTY. Input is
 // ignored while the terminal is suspended (detached) so a backgrounded
-// session stays idle.
+// session stays idle. Forwarding input pins the viewport back to live
+// output, like a GUI terminal does when you type while scrolled up.
 func (t *EmbeddedTerminal) WriteInput(p []byte) {
 	t.mu.Lock()
 	exited := t.exited
@@ -280,7 +316,136 @@ func (t *EmbeddedTerminal) WriteInput(p []byte) {
 	if exited || susp || m == nil || len(p) == 0 {
 		return
 	}
+	t.ScrollToBottom()
 	_, _ = m.Write(p)
+}
+
+// --- Scrollback viewport ---------------------------------------------------
+//
+// The VT emulator records every line that scrolls off the top of the live
+// screen into its scrollback ring buffer. The methods below move a viewport
+// window through that merged (scrollback + screen) history; the terminal
+// keeps rendering into the same pane, only the part of the history shown
+// changes. Scrolling never touches the PTY: the attached process keeps
+// running and its output keeps flowing, exactly like a GUI terminal's
+// scrollback. (tmux manages its own history instead — its client renders
+// copy-mode itself, so the app forwards wheel events to the PTY there.)
+
+// ScrollUp moves the viewport n lines back into the scrollback, clamped to
+// the oldest recorded line.
+func (t *EmbeddedTerminal) ScrollUp(n int) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.scrollUp = min(t.scrollUp+n, t.emu.ScrollbackLen())
+	t.mu.Unlock()
+}
+
+// ScrollDown moves the viewport n lines toward live output, clamped at the
+// bottom (scrollUp == 0).
+func (t *EmbeddedTerminal) ScrollDown(n int) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.scrollUp = max(t.scrollUp-n, 0)
+	t.mu.Unlock()
+}
+
+// ScrollToBottom pins the viewport back to live output.
+func (t *EmbeddedTerminal) ScrollToBottom() {
+	t.mu.Lock()
+	t.scrollUp = 0
+	t.mu.Unlock()
+}
+
+// ScrollTop jumps the viewport to the oldest line in the scrollback.
+func (t *EmbeddedTerminal) ScrollTop() {
+	t.mu.Lock()
+	t.scrollUp = t.emu.ScrollbackLen()
+	t.mu.Unlock()
+}
+
+// ScrolledUp reports whether the viewport is detached from live output.
+func (t *EmbeddedTerminal) ScrolledUp() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scrollUp > 0
+}
+
+// ScrollOffset returns the number of lines the viewport is scrolled back
+// from the bottom of the merged buffer.
+func (t *EmbeddedTerminal) ScrollOffset() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scrollUp
+}
+
+// distFromBottomLocked maps a viewport row to its distance from the bottom
+// of the merged (scrollback + screen) buffer. Callers must hold t.mu.
+func (t *EmbeddedTerminal) distFromBottomLocked(row int) int {
+	sbLen := t.emu.ScrollbackLen()
+	h := t.emu.Height()
+	top := max(sbLen-t.scrollUp, 0)
+	abs := min(top+row, sbLen+h-1)
+	return sbLen + h - 1 - abs
+}
+
+// selRow is one selected buffer row: a merged-buffer index (scrollback +
+// screen) with its inclusive column span.
+type selRow struct {
+	abs    int
+	x0, x1 int
+}
+
+// selectionRowsLocked resolves the current two-point mark into the stream of
+// selected rows, oldest first, with stream semantics: the topmost point's row
+// runs from its column to end-of-line, the bottommost point's row runs from
+// start-of-line to its column, and every row in between is selected in full.
+// A single-row selection is a plain column span between the two columns.
+// Callers must hold t.mu.
+func (t *EmbeddedTerminal) selectionRowsLocked(w int) []selRow {
+	h := t.emu.Height()
+	total := t.emu.ScrollbackLen() + h
+	if w < 1 || total < 1 {
+		return nil
+	}
+	// Convert the bottom-anchored rows to merged indices. Whichever point is
+	// on top starts the stream (its column to end-of-line) and whichever is
+	// below ends it (start-of-line to its column); each point keeps its own
+	// column regardless of the drag direction.
+	aIdx := total - 1 - t.selDY0
+	eIdx := total - 1 - t.selDY1
+	topIdx, botIdx := aIdx, eIdx
+	topX, botX := t.selX0, t.selX1
+	if aIdx > eIdx {
+		topIdx, botIdx = eIdx, aIdx
+		topX, botX = t.selX1, t.selX0
+	}
+	topIdx = max(topIdx, 0)
+	botIdx = min(botIdx, total-1)
+
+	rows := make([]selRow, 0, botIdx-topIdx+1)
+	for abs := topIdx; abs <= botIdx; abs++ {
+		var x0, x1 int
+		switch {
+		case abs == topIdx && abs == botIdx:
+			// Single row: span between the two columns.
+			x0, x1 = min(topX, botX), max(topX, botX)
+		case abs == topIdx:
+			// Top row: from the point's column to end-of-line.
+			x0, x1 = topX, w-1
+		case abs == botIdx:
+			// Bottom row: from start-of-line to the point's column.
+			x0, x1 = 0, botX
+		default:
+			// Everything in between: the whole line.
+			x0, x1 = 0, w-1
+		}
+		rows = append(rows, selRow{abs: abs, x0: max(x0, 0), x1: min(x1, w-1)})
+	}
+	return rows
 }
 
 // --- Mouse text selection -------------------------------------------------
@@ -293,8 +458,16 @@ func (t *EmbeddedTerminal) WriteInput(p []byte) {
 // since the text is read from the rendered emulator grid — whatever is on
 // screen (shell output, tmux panes, alternate-screen apps) can be marked.
 
-// MousePress starts a selection anchored at cell (x, y), replacing any
-// previous selection. Coordinates outside the screen are clamped.
+// MousePress starts a selection anchored at viewport cell (x, y), replacing
+// any previous selection. Coordinates outside the viewport are clamped. The
+// anchor row is stored bottom-relative, so the mark follows its text through
+// scrollback scrolling and new output.
+//
+// Selections use stream semantics (like most desktop terminals): whatever
+// point is on top marks its row from that column to end-of-line, the point
+// below from start-of-line to its column, and every row in between is marked
+// in full — a multi-line mark is a stream of text, not a rectangle, and the
+// drag direction does not change the shape.
 func (t *EmbeddedTerminal) MousePress(x, y int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -304,19 +477,44 @@ func (t *EmbeddedTerminal) MousePress(x, y int) {
 	x, y = clampCell(t.emu.Width(), t.emu.Height(), x, y)
 	t.selecting = true
 	t.hasSelection = true
-	t.selX0, t.selY0 = x, y
-	t.selX1, t.selY1 = x, y
+	t.selX0 = x
+	t.selDY0 = t.distFromBottomLocked(y)
+	t.selX1, t.selDY1 = x, t.selDY0
 }
 
-// MouseDrag extends the ongoing selection toward cell (x, y). It is a no-op
-// when no selection is in progress (e.g. stray motion events after a release).
+// MouseDrag extends the ongoing selection toward viewport cell (x, y). It is
+// a no-op when no selection is in progress (e.g. stray motion events after a
+// release).
+//
+// Dragging past the top or bottom edge of the viewport auto-scrolls it (one
+// step per out-of-range row) and extends the selection to the edge, so
+// selections taller than the window can be built by dragging beyond it —
+// like a GUI terminal. This only moves the local scrollback viewport; while
+// a tmux client is attached the app additionally forwards wheel sequences so
+// tmux scrolls its own history (see the app's motion handler).
 func (t *EmbeddedTerminal) MouseDrag(x, y int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.selecting {
 		return
 	}
-	t.selX1, t.selY1 = clampCell(t.emu.Width(), t.emu.Height(), x, y)
+	h := t.emu.Height()
+	// Dragging above the viewport: scroll the viewport back into the
+	// scrollback until the phantom row comes into view (or history runs
+	// out, in which case the selection simply pins to the top row).
+	for y < 0 && t.scrollUp < t.emu.ScrollbackLen() {
+		t.scrollUp++
+		y++
+	}
+	// Dragging below the viewport: scroll back toward live output; the
+	// phantom row lands on the bottom row.
+	for y >= h && t.scrollUp > 0 {
+		t.scrollUp--
+		y = h - 1
+	}
+	x, y = clampCell(t.emu.Width(), h, x, y)
+	t.selX1 = x
+	t.selDY1 = t.distFromBottomLocked(y)
 }
 
 // MouseRelease finishes the drag and returns the selected text ("" when the
@@ -343,10 +541,14 @@ func (t *EmbeddedTerminal) ClearSelection() {
 	t.mu.Unlock()
 }
 
-// SelectedText returns the text inside the selection rectangle — one line per
-// terminal row with trailing blanks trimmed — or "" when nothing can be
-// selected. The text is extracted from a consistent snapshot of the emulator
-// grid, so it matches exactly what View paints (including the highlight).
+// SelectedText returns the text inside the selection — one line per buffer
+// row with trailing blanks trimmed — or "" when nothing can be selected.
+// Rows follow stream semantics (see selectionRowsLocked): multi-line marks
+// include every line between the anchor and the end point, in full. The
+// selection spans the merged (scrollback + live screen) history, so it
+// reaches back into the scrollback while the viewport is scrolled up.
+// Text is extracted from a consistent snapshot of the emulator, so it matches
+// exactly what View paints (including the highlight).
 func (t *EmbeddedTerminal) SelectedText() string {
 	base := t.emu
 	w, h := base.Width(), base.Height()
@@ -355,29 +557,38 @@ func (t *EmbeddedTerminal) SelectedText() string {
 	}
 
 	t.mu.Lock()
-	x0, y0 := t.selX0, t.selY0
-	x1, y1 := t.selX1, t.selY1
-	none := !t.hasSelection
-	t.mu.Unlock()
-	if none {
+	defer t.mu.Unlock()
+	if !t.hasSelection {
 		return ""
 	}
+	rows := t.selectionRowsLocked(w)
+	if len(rows) == 0 {
+		return ""
+	}
+	sbLen := base.ScrollbackLen()
 
-	// Normalize (drag direction may be reversed) and clamp to the screen.
-	x0, x1 = min(x0, x1), max(x0, x1)
-	y0, y1 = min(y0, y1), max(y0, y1)
-	x0, x1 = max(x0, 0), min(x1, w-1)
-	y0, y1 = max(y0, 0), min(y1, h-1)
-
+	// Screen snapshot for the live-screen part of the selection; scrollback
+	// lines are read cell-by-cell through the emulator's safe API.
 	buf := uv.NewScreenBuffer(w, h)
 	base.Draw(&buf, base.Bounds())
 
-	lines := make([]string, 0, y1-y0+1)
-	for y := y0; y <= y1; y++ {
+	lines := make([]string, 0, len(rows))
+	for _, r := range rows {
 		var sb strings.Builder
-		for x := x0; x <= x1; x++ {
-			if cell := buf.CellAt(x, y); cell != nil {
-				sb.WriteString(cell.Content)
+		if r.abs < sbLen {
+			for x := r.x0; x <= r.x1; x++ {
+				if cell := base.ScrollbackCellAt(x, r.abs); cell != nil {
+					sb.WriteString(cell.Content)
+				} else {
+					sb.WriteByte(' ')
+				}
+			}
+		} else {
+			row := r.abs - sbLen
+			for x := r.x0; x <= r.x1; x++ {
+				if cell := buf.CellAt(x, row); cell != nil {
+					sb.WriteString(cell.Content)
+				}
 			}
 		}
 		lines = append(lines, strings.TrimRight(sb.String(), " \t"))
@@ -391,14 +602,15 @@ func clampCell(w, h, x, y int) (int, int) {
 }
 
 // highlightSelection paints the current mouse selection in reverse video so
-// the marked region is visible while dragging.
+// the marked region is visible while dragging, following the same stream
+// geometry as SelectedText (selectionRowsLocked). The selection spans the
+// merged (scrollback + screen) history; only the part intersecting the
+// current viewport is painted.
 func (t *EmbeddedTerminal) highlightSelection(buf uv.ScreenBuffer) {
+	base := t.emu
 	t.mu.Lock()
-	x0, y0 := t.selX0, t.selY0
-	x1, y1 := t.selX1, t.selY1
-	none := !t.hasSelection
-	t.mu.Unlock()
-	if none {
+	defer t.mu.Unlock()
+	if !t.hasSelection {
 		return
 	}
 
@@ -406,21 +618,27 @@ func (t *EmbeddedTerminal) highlightSelection(buf uv.ScreenBuffer) {
 	if w < 1 || h < 1 {
 		return
 	}
-	// Normalize and clamp the rectangle.
-	lx, hx := min(x0, x1), max(x0, x1)
-	ly, hy := min(y0, y1), max(y0, y1)
-	lx, hx = max(lx, 0), min(hx, w-1)
-	ly, hy = max(ly, 0), min(hy, h-1)
+	sbLen := base.ScrollbackLen()
+	top := max(sbLen-t.scrollUp, 0)
 
-	for y := ly; y <= hy; y++ {
-		for x := lx; x <= hx; x++ {
-			cell := buf.CellAt(x, y)
-			if cell == nil {
-				continue
+	for _, r := range t.selectionRowsLocked(w) {
+		vrow := r.abs - top
+		if vrow < 0 || vrow >= h {
+			continue
+		}
+		for x := r.x0; x <= r.x1; x++ {
+			var cell *uv.Cell
+			if r.abs < sbLen {
+				// ScrollbackCellAt already returns a private clone.
+				cell = base.ScrollbackCellAt(x, r.abs)
+			} else if c := buf.CellAt(x, vrow); c != nil {
+				cell = c.Clone()
 			}
-			cell = cell.Clone()
+			if cell == nil {
+				cell = &uv.Cell{}
+			}
 			cell.Style.Attrs |= uv.AttrReverse
-			buf.SetCell(x, y, cell)
+			buf.SetCell(x, vrow, cell)
 		}
 	}
 }
@@ -543,10 +761,34 @@ func (t *EmbeddedTerminal) View() string {
 	buf := uv.NewScreenBuffer(w, h)
 	base.Draw(&buf, base.Bounds())
 
+	// Scrollback viewport: when scrolled back, overwrite the top rows with
+	// history lines from the emulator's scrollback ring; the live screen
+	// keeps rendering the remaining bottom rows. The live cursor is not
+	// drawn while detached from the live screen.
+	t.mu.Lock()
+	up := t.scrollUp
+	t.mu.Unlock()
+	sbLen := base.ScrollbackLen()
+	scrolled := up > 0 && sbLen > 0
+	if scrolled {
+		top := max(sbLen-up, 0)
+		for row := 0; row < h && top+row < sbLen; row++ {
+			abs := top + row
+			blank := &uv.Cell{}
+			for x := 0; x < w; x++ {
+				cell := base.ScrollbackCellAt(x, abs) // returns a clone
+				if cell == nil {
+					cell = blank
+				}
+				buf.SetCell(x, row, cell)
+			}
+		}
+	}
+
 	// Mouse selection highlight (reverse video over the marked rectangle).
 	t.highlightSelection(buf)
 
-	if !base.CursorHidden() {
+	if !scrolled && !base.CursorHidden() {
 		if pos := base.CursorPosition(); pos.X >= 0 && pos.Y >= 0 && pos.X < w && pos.Y < h {
 			cell := buf.CellAt(pos.X, pos.Y)
 			if cell == nil {
@@ -842,4 +1084,35 @@ func ctrlByte(r rune) (byte, bool) {
 		return 0x00, true
 	}
 	return 0, false
+}
+
+// WheelScrollLines is how many lines one wheel notch (or one trackpad scroll
+// event) moves the embedded-terminal scrollback viewport. Terminals commonly
+// use three lines per notch; trackpads emit many small events, which then
+// scrolls smoothly line by line.
+const WheelScrollLines = 3
+
+// SGRWheelSeq returns an SGR (1006) mouse wheel sequence — button 64 is
+// wheel-up, 65 wheel-down — with 1-based cell coordinates. tmux parses these
+// natively when its "mouse" option is on and scrolls pane history through
+// its own copy-mode, entering and leaving it automatically at the edges.
+func SGRWheelSeq(up bool, x, y int) []byte {
+	btn := 65
+	if up {
+		btn = 64
+	}
+	return []byte(fmt.Sprintf("\x1b[<%d;%d;%dM", btn, max(x, 0)+1, max(y, 0)+1))
+}
+
+// SGRMousePress, SGRMouseDrag and SGRMouseRelease return SGR (1006) mouse
+// sequences for the left button at 0-based cell coordinates. tmux parses
+// them natively with its "mouse" option on and drives its own selection
+// across pane history — auto-scrolling while a drag reaches the pane edges —
+// copying the result via OSC 52 on release (see Osc52Watcher).
+func SGRMousePress(x, y int) []byte   { return sgrMouseSeq(0, 'M', x, y) }
+func SGRMouseDrag(x, y int) []byte    { return sgrMouseSeq(32, 'M', x, y) }
+func SGRMouseRelease(x, y int) []byte { return sgrMouseSeq(0, 'm', x, y) }
+
+func sgrMouseSeq(button int, final byte, x, y int) []byte {
+	return []byte(fmt.Sprintf("\x1b[<%d;%d;%d%c", button, max(x, 0)+1, max(y, 0)+1, final))
 }

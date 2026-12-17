@@ -389,10 +389,13 @@ func TestEmbeddedTerminal_MouseSelection(t *testing.T) {
 		t.Errorf("expected empty selection, got %q", got)
 	}
 
-	// Drag from the first row across both rows (bottom-up order on purpose
-	// to exercise normalization).
-	term.MousePress(0, 1)
-	term.MouseDrag(4, 0)
+	// Drag bottom-up from (4,1) to (0,0) — the order on purpose, to exercise
+	// normalization. Selection follows document order (stream semantics):
+	// the top point's row runs from its column to end-of-line ("hello"), the
+	// bottom point's row from start-of-line to its column ("world" — col 4
+	// is the last letter, so the whole word).
+	term.MousePress(4, 1)
+	term.MouseDrag(0, 0)
 	got := term.MouseRelease()
 	if got != "hello\nworld" {
 		t.Errorf("SelectedText = %q, want %q", got, "hello\nworld")

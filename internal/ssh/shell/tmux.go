@@ -40,6 +40,52 @@ func TmuxListSessionsArgs() []string {
 	return []string{"tmux", "list-sessions", "-F", quoteRemoteArg("#{session_name}")}
 }
 
+// TmuxUxSetupArgs returns the remote command that enables the tmux options
+// the embedded client relies on, server-wide:
+//
+//   - mouse on: tmux handles wheel events natively (scrolling pane history
+//     through copy-mode) and drives mouse selection across its own
+//     scrollback, auto-scrolling while a drag reaches the pane edges,
+//   - set-clipboard on: a completed mouse selection is emitted as an OSC 52
+//     sequence on the client's output, which the app captures and copies to
+//     the local clipboard (the remote host cannot reach it directly),
+//   - history-limit: a generous scrollback so selections can span real
+//     history,
+//   - explicit MouseDragEnd1Pane bindings in both key tables so releasing a
+//     drag always copies (and cancels) the selection.
+func TmuxUxSetupArgs() []string {
+	return append([]string{"tmux"}, tmuxUxOptions()...)
+}
+
+// TmuxNewSessionUxArgs returns a chained remote command that creates a
+// detached session — starting the tmux server when none runs — and applies
+// the UX options in one shot, so they are in place before any client
+// attaches. The ";" separator is quoted because the remote shell re-parses
+// the command line (see quoteRemoteArg); tmux receives it as the chain
+// separator.
+func TmuxNewSessionUxArgs(sessionName string) []string {
+	if sessionName == "" {
+		sessionName = TmuxSessionName
+	}
+	return append(
+		[]string{"tmux", "new-session", "-d", "-s", quoteRemoteArg(sessionName), quoteRemoteArg(";")},
+		tmuxUxOptions()...,
+	)
+}
+
+// tmuxUxOptions is the chained option/bind sequence applied by both entry
+// points above (see TmuxUxSetupArgs).
+func tmuxUxOptions() []string {
+	sep := quoteRemoteArg(";")
+	return []string{
+		"set", "-g", "mouse", "on", sep,
+		"set", "-g", "set-clipboard", "on", sep,
+		"set", "-g", "history-limit", "10000", sep,
+		"bind", "-T", "copy-mode", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel", sep,
+		"bind", "-T", "copy-mode-vi", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel",
+	}
+}
+
 // TmuxSwitchClientArgs returns the remote command that moves the attached
 // tmux client to the given session.
 func TmuxSwitchClientArgs(sessionName string) []string {

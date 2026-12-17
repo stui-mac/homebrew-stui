@@ -407,5 +407,5 @@ func (m Model) View() string {
 // mouseHelpBinding is a display-only hint for the embedded-terminal mouse
 // support: left-drag marks text (copied on release), right-click pastes.
 func mouseHelpBinding() key.Binding {
-	return key.NewBinding(key.WithKeys("drag"), key.WithHelp("drag", "copy, r-click paste"))
+	return key.NewBinding(key.WithKeys("drag"), key.WithHelp("drag", "copy"))
 }

@@ -360,22 +360,27 @@ func (m *AppModel) activeEmbeddedShell() (sess *ServerSession, sh *shellrunner.E
 }
 
 // handleTerminalMouse implements mouse support for the focused embedded
-// terminal (plain shell and tmux client alike):
+// terminal:
 //
-//   - left-drag marks terminal text; releasing the button copies the marked
-//     text to the clipboard (system clipboard + OSC 52) and drops the mark
-//     immediately, GUI-terminal style, so no stale highlight lingers,
-//   - right-click pastes the clipboard into the PTY.
+//   - wheel/trackpad scrolling: on the shell tab the app scrolls its own
+//     scrollback viewport (EmbeddedTerminal.ScrollUp/ScrollDown); on the tmux
+//     tab the wheel event is forwarded to the PTY as an SGR mouse sequence,
+//     which tmux handles natively (scrolling pane history through copy-mode,
+//     entering and leaving it automatically at the edges),
+//   - shell tab, left-drag: the app marks terminal text locally — including
+//     lines scrolled into the scrollback, auto-scrolling when the drag
+//     passes the pane edges; releasing copies the marked text to the
+//     clipboard (system clipboard + OSC 52) and drops the mark immediately,
+//   - tmux tab, left press/drag/release: forwarded to the PTY as SGR mouse
+//     sequences so tmux drives its own selection across its scrollback
+//     (auto-scrolling at the pane edges) and copies on release via OSC 52,
+//     which the client's Osc52Watcher turns into a ClipboardCopyMsg and the
+//     local clipboard,
+//   - right-click pastes the local clipboard into the PTY (both tabs).
 //
-// Mouse events never reach the PTY: selection works on the rendered emulator
-// grid, so whatever is on screen (shell output, tmux panes, alternate-screen
-// apps like nano or less) can be marked regardless of the program running in
-// there. Wheel events and input outside the terminal pane are ignored.
+// Input outside the terminal pane is ignored (drags are clamped to the pane
+// when forwarded to tmux).
 func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	switch msg.Button {
-	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown, tea.MouseButtonWheelLeft, tea.MouseButtonWheelRight:
-		return m, nil
-	}
 	// The tmux menu/dialog own the screen while open.
 	if m.tmuxMenu || m.tmuxDialog {
 		return m, nil
@@ -393,25 +398,72 @@ func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		originY = tmuxBarRow + 1
 	}
 	x, y := msg.X, msg.Y-originY
-	if y < 0 {
+
+	switch msg.Button {
+	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+		up := msg.Button == tea.MouseButtonWheelUp
+		if m.ActiveTabType == TabTypeTmux {
+			// tmux owns its history: forward the wheel as an SGR mouse
+			// sequence (the client was started with the tmux "mouse" option
+			// on) and let tmux scroll/copy-mode natively.
+			sh.WriteInput(shellrunner.SGRWheelSeq(up, x, y))
+			return m, m.listenShellCmd(sh)
+		}
+		// Plain shell: scroll the embedded terminal's scrollback viewport.
+		if up {
+			sh.ScrollUp(shellrunner.WheelScrollLines)
+		} else {
+			sh.ScrollDown(shellrunner.WheelScrollLines)
+		}
+		return m, m.listenShellCmd(sh)
+
+	case tea.MouseButtonWheelLeft, tea.MouseButtonWheelRight:
 		return m, nil
 	}
 
 	switch msg.Action {
 	case tea.MouseActionPress:
+		// Selections only start inside the terminal pane.
+		if y < 0 {
+			return m, nil
+		}
 		if msg.Button == tea.MouseButtonRight {
 			return m.pasteClipboard(sh)
+		}
+		if m.ActiveTabType == TabTypeTmux {
+			// tmux owns selection on its tab: forward the press so tmux
+			// starts its own selection, spanning its scrollback and
+			// auto-scrolling as the drag reaches the pane edges.
+			if msg.Button == tea.MouseButtonLeft {
+				sh.WriteInput(shellrunner.SGRMousePress(x, clampPaneRow(y, m.tmuxContentHeight())))
+			}
+			return m, m.listenShellCmd(sh)
 		}
 		sh.ClearSelection()
 		sh.MousePress(x, y)
 
 	case tea.MouseActionMotion:
 		if msg.Button == tea.MouseButtonLeft {
+			if m.ActiveTabType == TabTypeTmux {
+				// Forward the drag clamped to the pane: motion at the pane
+				// edges makes tmux auto-scroll while the selection grows.
+				sh.WriteInput(shellrunner.SGRMouseDrag(x, clampPaneRow(y, m.tmuxContentHeight())))
+				return m, m.listenShellCmd(sh)
+			}
+			// Plain shell: dragging past the pane edges auto-scrolls the
+			// local scrollback viewport and extends the selection.
 			sh.MouseDrag(x, y)
 		}
 
 	case tea.MouseActionRelease:
 		if msg.Button == tea.MouseButtonLeft {
+			if m.ActiveTabType == TabTypeTmux {
+				// tmux copies the selection on release by emitting OSC 52;
+				// the client's Osc52Watcher turns it into a ClipboardCopyMsg
+				// that lands on the local clipboard.
+				sh.WriteInput(shellrunner.SGRMouseRelease(x, clampPaneRow(y, m.tmuxContentHeight())))
+				return m, m.listenShellCmd(sh)
+			}
 			if text := sh.MouseRelease(); strings.TrimSpace(text) != "" {
 				if err := shellrunner.CopyTextToClipboard(text); err != nil {
 					return m, m.setToast(err.Error(), true, 2*time.Second)
@@ -423,6 +475,16 @@ func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, m.listenShellCmd(sh)
+}
+
+// clampPaneRow clamps a terminal-pane row to the pane's height, used when
+// forwarding mouse events to tmux (which expects coordinates inside the pane)
+// while the pointer may hover the session bar or footer.
+func clampPaneRow(y, paneH int) int {
+	if paneH < 1 {
+		return 0
+	}
+	return min(max(y, 0), paneH-1)
 }
 
 // pasteClipboard writes the system clipboard contents into the embedded

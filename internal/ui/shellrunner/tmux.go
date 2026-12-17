@@ -194,14 +194,18 @@ func parseTmuxSessionNames(out string) []string {
 // created when the host has no tmux sessions at all. term selects the
 // terminal emulation type reported to the remote side (see shell.ResolveTerm).
 //
-// Mouse support: like the plain embedded shell, the tmux client supports
-// mouse selection handled locally by the app (see EmbeddedTerminal's
-// MousePress/MouseDrag/MouseRelease): dragging marks whatever tmux renders —
-// panes, status bar, copy-mode output — and releases copy it to the local
-// clipboard, while right-click pastes the clipboard into the tmux PTY. Mouse
-// events are never forwarded to the remote tmux, so tmux's own "mouse"
-// option is irrelevant here and no SGR mouse sequences leak to the remote
-// side.
+// Mouse support: the tmux client is started with tmux's "mouse" and
+// "set-clipboard" options on, and the app forwards wheel and left-button
+// mouse events as SGR sequences. tmux therefore owns selection on this tab:
+// dragging marks text across tmux's own scrollback (auto-scrolling while the
+// drag reaches the pane edges, so selections taller than the window work),
+// and releasing copies the selection — which tmux emits as OSC 52 on its
+// output. An Osc52Watcher on the PTY stream captures that payload and
+// delivers it to the app as a ClipboardCopyMsg, which writes the local
+// clipboard. Right-click stays app-local (paste from the local clipboard).
+// The plain shell tab, by contrast, uses the app's local selection
+// (EmbeddedTerminal.MousePress/MouseDrag/MouseRelease) over its scrollback
+// viewport.
 func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, term string, cols, rows int) (*EmbeddedShell, string, error) {
 	if session == nil {
 		return nil, "", errors.New("cannot launch tmux: nil master session")
@@ -212,12 +216,31 @@ func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, ter
 	// default "stui". A failed probe (e.g. no tmux server running yet)
 	// falls back to the default, whose -A attach creates it.
 	name := shell.TmuxSessionName
+	var existing []string
 	listCfg := sessionShellConfig(session, bundlePath, "")
 	listCfg.CustomArgs = shell.TmuxListSessionsArgs()
 	if out, err := shell.RunRemoteCommand(listCfg, tmuxCmdTimeout); err == nil {
-		if existing := parseTmuxSessionNames(string(out)); len(existing) > 0 {
-			name = existing[0]
-		}
+		existing = parseTmuxSessionNames(string(out))
+	}
+	if len(existing) > 0 {
+		name = existing[0]
+	}
+
+	// Apply the tmux options the embedded client relies on: native wheel
+	// scrolling (tmux scrolls pane history through copy-mode), native mouse
+	// selection across tmux's own scrollback (auto-scrolling while a drag
+	// reaches the pane edges), and OSC 52 clipboard emission on copy. Best
+	// effort — failures only cost scrolling/selection-copy. Note this flips
+	// server-wide options on.
+	if len(existing) > 0 {
+		// The server is known to be running.
+		_ = runTmuxRemote(session, bundlePath, shell.TmuxUxSetupArgs())
+	} else {
+		// No sessions — very likely no tmux server yet, and "set" would
+		// fail. Create the session detached (which starts the server) and
+		// apply the options in one chained command instead. If this fails
+		// the -A attach below still creates the session, just unconfigured.
+		_ = runTmuxRemote(session, bundlePath, shell.TmuxNewSessionUxArgs(name))
 	}
 
 	cfg := sessionShellConfig(session, bundlePath, term)
@@ -227,5 +250,18 @@ func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, ter
 	// error, which the app then surfaces as a (bogus) connection drop.
 	cfg.RequestTTY = true
 	sh, err := NewEmbeddedShell(cfg, cols, rows)
-	return sh, name, err
+	if err != nil {
+		return sh, name, err
+	}
+
+	// tmux copies completed mouse selections by emitting an OSC 52 sequence
+	// on its output (set-clipboard on). Watch the raw PTY stream, decode the
+	// payloads and deliver them to the app as ClipboardCopyMsg so the local
+	// clipboard gets the selected text — including everything the selection
+	// spanned in tmux's scrollback, beyond what is visible.
+	w := NewOsc52Watcher(func(text string) {
+		sh.pushEvent(ClipboardCopyMsg{Host: sh.Host, Text: text})
+	})
+	sh.SetOutputObserver(w.Feed)
+	return sh, name, nil
 }
