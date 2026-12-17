@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -135,18 +134,16 @@ func TestExecuteBundledSSH(t *testing.T) {
 		t.Fatalf("Command('ssh', '-V') failed: %v", err)
 	}
 
-	// ssh -V writes to stderr
+	// ssh -V writes to stderr. Version strings are intentionally not
+	// asserted: dependency versions are managed in versions.env and
+	// bumped automatically by the update-dependencies workflow.
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("ssh -V failed: %v (output: %s)", err, string(out))
 	}
 
-	versionStr := string(out)
-	if !strings.Contains(versionStr, "OpenSSH_10.6p2") {
-		t.Errorf("Expected OpenSSH_10.6p2 in version string, got: %s", versionStr)
-	}
-	if !strings.Contains(versionStr, "OpenSSL 4.1.0") {
-		t.Errorf("Expected OpenSSL 4.1.0 in version string, got: %s", versionStr)
+	if len(out) == 0 {
+		t.Error("Expected non-empty version output from ssh -V")
 	}
 }
 
@@ -184,9 +181,8 @@ func TestRelocatedBundleExecution(t *testing.T) {
 		t.Fatalf("Relocated ssh -V failed: %v (output: %s)", err, string(out))
 	}
 
-	versionStr := string(out)
-	if !strings.Contains(versionStr, "OpenSSH_10.6p2") {
-		t.Errorf("Expected OpenSSH_10.6p2, got %s", versionStr)
+	if len(out) == 0 {
+		t.Error("Expected non-empty version output from relocated ssh -V")
 	}
 }
 
