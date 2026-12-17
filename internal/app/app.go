@@ -387,8 +387,9 @@ func (m *AppModel) setShellActive(sess *ServerSession) {
 
 // openTmuxShell starts (or re-focuses) an embedded tmux client for the
 // session and switches the UI to the tmux tab. The remote command attaches
-// to the shared stui tmux session, creating it on first connect, so the
-// session survives stui detaches and reconnects.
+// to the host's first existing tmux session when one is present and only
+// creates the shared default stui session on a host with no sessions, so
+// the session survives stui detaches and reconnects.
 func (m *AppModel) openTmuxShell(sess *ServerSession) tea.Cmd {
 	if sess == nil {
 		return nil
@@ -408,7 +409,7 @@ func (m *AppModel) openTmuxShell(sess *ServerSession) tea.Cmd {
 	}
 
 	term := shell.ResolveTerm(sess.Host.TerminalType())
-	t, err := shellrunner.BuildEmbeddedTmuxFromSession(sess.MasterSession, m.bundlePath(), term, m.Width, m.tmuxContentHeight())
+	t, attachedName, err := shellrunner.BuildEmbeddedTmuxFromSession(sess.MasterSession, m.bundlePath(), term, m.Width, m.tmuxContentHeight())
 	if err != nil {
 		log.Printf("[app] Failed to launch embedded tmux for %q: %v", sess.Host.Alias, err)
 		m.setTmuxActive(sess)
@@ -416,9 +417,10 @@ func (m *AppModel) openTmuxShell(sess *ServerSession) tea.Cmd {
 		return m.setToast(fmt.Sprintf("Failed to launch tmux: %v", err), true, 4*time.Second)
 	}
 	sess.Tmux = t
-	// The attach command lands on the shared default session; later switches
-	// are tracked as they happen.
-	sess.TmuxCurrent = shell.TmuxSessionName
+	// The client lands on the host's first existing session, or the shared
+	// default stui session when the host has none; later switches are
+	// tracked as they happen.
+	sess.TmuxCurrent = attachedName
 	log.Printf("[app] Embedded tmux client launched for %q", sess.Host.Alias)
 	m.setTmuxActive(sess)
 	return tea.Batch(

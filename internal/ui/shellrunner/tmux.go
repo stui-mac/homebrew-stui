@@ -63,11 +63,7 @@ func ListTmuxSessions(session *master.MasterSession, bundlePath string) tea.Cmd 
 			msg.Err = err
 			return msg
 		}
-		for _, line := range strings.Split(string(out), "\n") {
-			if name := strings.TrimSpace(line); name != "" {
-				msg.Sessions = append(msg.Sessions, name)
-			}
-		}
+		msg.Sessions = parseTmuxSessionNames(string(out))
 		return msg
 	}
 }
@@ -180,19 +176,47 @@ func DetectTmux(session *master.MasterSession, bundlePath string) tea.Cmd {
 	}
 }
 
-// BuildEmbeddedTmuxFromSession starts an embedded tmux client for an active
-// MasterSession at the given size: the remote command attaches to the shared
-// stui tmux session, creating it on first connect. term selects the terminal
-// emulation type reported to the remote side (see shell.ResolveTerm).
-func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, term string, cols, rows int) (*EmbeddedShell, error) {
-	if session == nil {
-		return nil, errors.New("cannot launch tmux: nil master session")
+// parseTmuxSessionNames splits tmux list-sessions output into session names.
+func parseTmuxSessionNames(out string) []string {
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			names = append(names, name)
+		}
 	}
+	return names
+}
+
+// BuildEmbeddedTmuxFromSession starts an embedded tmux client for an active
+// MasterSession at the given size and returns the name of the session the
+// client attaches to. If the host already has tmux sessions, the client
+// attaches to the first one; the shared default "stui" session is only
+// created when the host has no tmux sessions at all. term selects the
+// terminal emulation type reported to the remote side (see shell.ResolveTerm).
+func BuildEmbeddedTmuxFromSession(session *master.MasterSession, bundlePath, term string, cols, rows int) (*EmbeddedShell, string, error) {
+	if session == nil {
+		return nil, "", errors.New("cannot launch tmux: nil master session")
+	}
+
+	// Probe existing sessions first: attaching by name never creates a
+	// session, so a host with sessions present is never handed the
+	// default "stui". A failed probe (e.g. no tmux server running yet)
+	// falls back to the default, whose -A attach creates it.
+	name := shell.TmuxSessionName
+	listCfg := sessionShellConfig(session, bundlePath, "")
+	listCfg.CustomArgs = shell.TmuxListSessionsArgs()
+	if out, err := shell.RunRemoteCommand(listCfg, tmuxCmdTimeout); err == nil {
+		if existing := parseTmuxSessionNames(string(out)); len(existing) > 0 {
+			name = existing[0]
+		}
+	}
+
 	cfg := sessionShellConfig(session, bundlePath, term)
-	cfg.CustomArgs = shell.TmuxAttachArgs("")
+	cfg.CustomArgs = shell.TmuxAttachArgs(name)
 	// tmux is a terminal application: without a remote PTY it aborts with
 	// "open terminal failed: not a terminal" and the mux slave exits with an
 	// error, which the app then surfaces as a (bogus) connection drop.
 	cfg.RequestTTY = true
-	return NewEmbeddedShell(cfg, cols, rows)
+	sh, err := NewEmbeddedShell(cfg, cols, rows)
+	return sh, name, err
 }
