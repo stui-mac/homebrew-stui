@@ -26,10 +26,7 @@ func tabCenterX(t *testing.T, m *AppModel, i int) int {
 }
 
 func TestHeaderTabAt_HitsEachTabCenter(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	tabs := app.Tabs()
@@ -51,10 +48,7 @@ func TestHeaderTabAt_HitsEachTabCenter(t *testing.T) {
 }
 
 func TestHeaderTabAt_MissesMarginsAndPastEnd(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	// Past the right edge of the last tab.
@@ -73,10 +67,7 @@ func TestHeaderTabAt_MissesMarginsAndPastEnd(t *testing.T) {
 }
 
 func TestUpdate_MouseClickOnHeaderSwitchesTab(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	if app.ActiveScreen != ScreenHostList || app.HostList.ActiveTab() != hostlist.TabHosts {
@@ -100,10 +91,7 @@ func TestUpdate_MouseClickOnHeaderSwitchesTab(t *testing.T) {
 }
 
 func TestUpdate_MouseClickOnHeaderMissDoesNotSwitch(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	_, _ = app.Update(tea.MouseMsg{

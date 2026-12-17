@@ -21,10 +21,7 @@ func tmuxBarSegmentCenter(t *testing.T, m *AppModel, sess *ServerSession, i int)
 }
 
 func TestTmuxBarSessionAt_HitsEachSessionCenter(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	sess := &ServerSession{
@@ -46,10 +43,7 @@ func TestTmuxBarSessionAt_HitsEachSessionCenter(t *testing.T) {
 }
 
 func TestTmuxBarSessionAt_MissesMarginsAndPastEnd(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	sess := &ServerSession{
@@ -72,10 +66,7 @@ func TestTmuxBarSessionAt_MissesMarginsAndPastEnd(t *testing.T) {
 }
 
 func TestTmuxBarSessionAt_FallsBackToCurrentSession(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: "/nonexistent-config"})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: "/nonexistent-config"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	// List not loaded yet: only the attached session is shown.

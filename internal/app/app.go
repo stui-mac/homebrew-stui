@@ -22,12 +22,11 @@ import (
 	"stui/internal/ssh/shell"
 	"stui/internal/ssh/socket"
 	"stui/internal/sshconfig"
-	"stui/internal/sshkey"
+
 	"stui/internal/ui/connecting"
 	"stui/internal/ui/helpfooter"
 	"stui/internal/ui/hostlist"
 	"stui/internal/ui/sessionhub"
-	"stui/internal/ui/sftpview"
 	"stui/internal/ui/shellrunner"
 	"stui/internal/ui/theme"
 )
@@ -47,12 +46,17 @@ type AppModel struct {
 	Sessions     map[string]*ServerSession
 	SessionOrder []string
 
-	// Active State (pointers kept for backward compatibility and active focus)
-	SelectedHost  *sshconfig.HostEntry
-	ActiveSession *master.MasterSession
-	SFTPClient    *sftpclient.Client
-	SFTPView      sftpview.Model
-	SessionHub    sessionhub.Model
+	// SelectedHost is the host stui is connecting to: set from the CLI target
+	// or a host-list selection. It records the connect intent only and is
+	// never synced from the session map.
+	SelectedHost *sshconfig.HostEntry
+
+	// SessionHub is the hub view of the active host; syncActivePointers keeps
+	// it aligned with the active session. Every other piece of per-session
+	// state (master session, SFTP client/view, shell, tmux) lives in
+	// Sessions and is read through m.Sessions[m.ActiveHost] — there are no
+	// mirrored copies on AppModel.
+	SessionHub sessionhub.Model
 
 	// Sub-models
 	HostList   hostlist.Model
@@ -67,6 +71,10 @@ type AppModel struct {
 	ToastMessage string
 	ToastIsError bool
 	ToastExpiry  time.Time
+
+	// startupToast is set by New when the SSH config could not be loaded;
+	// Init turns it into a visible toast once the program is running.
+	startupToast string
 
 	// Connection context. Tracked per host so that starting a connection to
 	// one host never cancels another host's live master session (ssh runs
@@ -127,8 +135,11 @@ func (s *tokenScanner) Feed(p []byte) bool {
 	return false
 }
 
-// New creates and initializes the root AppModel.
-func New(cfg AppConfig) (*AppModel, error) {
+// New creates and initializes the root AppModel. It cannot fail: an
+// unreadable or malformed SSH config degrades to an empty host list plus a
+// startup warning toast (surfaced by Init), and a missing OpenSSH bundle
+// falls back to the system ssh on PATH.
+func New(cfg AppConfig) *AppModel {
 	if cfg.ConfigPath == "" {
 		cfg.ConfigPath = sshconfig.DefaultConfigPath()
 	}
@@ -139,62 +150,15 @@ func New(cfg AppConfig) (*AppModel, error) {
 
 	log.Printf("[app] Initializing stui (configPath=%q, bundlePath=%q, targetHost=%q)", cfg.ConfigPath, cfg.BundlePath, cfg.TargetHost)
 
-	// Resolve OpenSSH Bundle
-	var b *bundle.Bundle
-	var err error
-	if cfg.BundlePath != "" {
-		b = bundle.New(cfg.BundlePath)
-		if valErr := b.Validate(); valErr == nil {
-			log.Printf("[app] Using custom OpenSSH bundle at %s", b.Root())
-		} else {
-			log.Printf("[app] Configured bundlePath %q invalid (%v), trying bundle.Find()", cfg.BundlePath, valErr)
-			foundBundle, findErr := bundle.Find()
-			if findErr == nil {
-				b = foundBundle
-				log.Printf("[app] OpenSSH bundle resolved at: %s", b.Root())
-			} else {
-				log.Printf("[app] No OpenSSH bundle found (%v), using system PATH fallback", findErr)
-				b = nil
-			}
-		}
-	} else {
-		b, err = bundle.Find()
-		if err != nil {
-			log.Printf("[app] No OpenSSH bundle found (%v), using system PATH fallback", err)
-			b = nil
-		} else {
-			log.Printf("[app] OpenSSH bundle resolved at: %s", b.Root())
-		}
-	}
+	b := resolveBundle(cfg.BundlePath)
+	hosts, warnings, loadErr := loadSSHState(cfg.ConfigPath)
 
-	// Initialize MasterManager
-	mgr := master.NewManager(b)
-
-	// Load Hosts from ~/.ssh/config
-	var hosts []sshconfig.HostEntry
-	var warnings []sshconfig.ValidationWarning
-	if sshCfg, loadErr := sshconfig.LoadConfig(cfg.ConfigPath); loadErr == nil {
-		hosts, _ = sshconfig.ListHosts(sshCfg)
-		warnings, _ = sshconfig.LintFile(cfg.ConfigPath)
-		log.Printf("[app] Loaded %d host entries from %s (%d lint warnings)", len(hosts), cfg.ConfigPath, len(warnings))
-	} else {
-		log.Printf("[app] Failed to load SSH config from %s: %v", cfg.ConfigPath, loadErr)
-	}
-
+	// Initial geometry, used until the first WindowSizeMsg arrives.
 	w, h := 80, 24
 	footerModel := helpfooter.New(w)
-	contentH := h - 2 - footerModel.Height()
-	if contentH < 5 {
-		contentH = 5
-	}
-
-	hlModel := hostlist.New(hosts, cfg.ConfigPath, w, contentH)
-	hlModel.SetWarnings(warnings)
+	contentH := contentHeightFor(h, footerModel.Height())
 
 	dummyHost := sshconfig.HostEntry{Alias: "stui"}
-	connModel := connecting.New(dummyHost, w, contentH)
-	hubModel := sessionhub.New(dummyHost, nil, w, contentH)
-
 	app := &AppModel{
 		Config:         cfg,
 		ActiveScreen:   ScreenHostList,
@@ -203,51 +167,107 @@ func New(cfg AppConfig) (*AppModel, error) {
 		Sessions:       make(map[string]*ServerSession),
 		SessionOrder:   nil,
 		connectCancels: make(map[string]context.CancelFunc),
-		HostList:       hlModel,
-		Connecting:     connModel,
-		SessionHub:     hubModel,
+		HostList:       hostlist.New(hosts, cfg.ConfigPath, w, contentH),
+		Connecting:     connecting.New(dummyHost, w, contentH),
+		SessionHub:     sessionhub.New(dummyHost, nil, w, contentH),
 		Footer:         footerModel,
-		MasterManager:  mgr,
+		MasterManager:  master.NewManager(b),
 		Bundle:         b,
 	}
+	app.HostList.SetWarnings(warnings)
 
-	// If initial TargetHost was requested via CLI, queue it
-	if cfg.TargetHost != "" {
-		matched := matchHost(hosts, cfg.TargetHost)
-		if matched != nil {
-			app.SelectedHost = matched
-			app.ActiveScreen = ScreenConnecting
-			app.Connecting = connecting.New(*matched, w, h-2)
-			app.Footer.SetState(helpfooter.ScreenConnecting)
-			log.Printf("[app] Target host %q matched in SSH config: %s", cfg.TargetHost, matched.Alias)
-		} else {
-			log.Printf("[app] Target host %q was NOT found in SSH config %s (discovered %d hosts). Adding host to config...", cfg.TargetHost, cfg.ConfigPath, len(hosts))
-			newEntry, addErr := sshconfig.AppendHostToConfig(cfg.ConfigPath, cfg.TargetHost)
-			if addErr != nil {
-				log.Printf("[app] Failed to append host %q to SSH config: %v", cfg.TargetHost, addErr)
-			} else {
-				// Reload configuration
-				if sshCfg, loadErr := sshconfig.LoadConfig(cfg.ConfigPath); loadErr == nil {
-					hosts, _ = sshconfig.ListHosts(sshCfg)
-					warnings, _ = sshconfig.LintFile(cfg.ConfigPath)
-					app.HostList.SetHosts(hosts)
-					app.HostList.SetWarnings(warnings)
-				}
-				if newEntry != nil {
-					if m := matchHost(hosts, newEntry.Alias); m != nil {
-						newEntry = m
-					}
-					app.SelectedHost = newEntry
-					app.ActiveScreen = ScreenConnecting
-					app.Connecting = connecting.New(*newEntry, w, h-2)
-					app.Footer.SetState(helpfooter.ScreenConnecting)
-					log.Printf("[app] Added target host %q (%s) to config and queued connection", cfg.TargetHost, newEntry.Alias)
-				}
-			}
-		}
+	if loadErr != nil {
+		// LoadConfig creates a missing config file, so any error here means
+		// the config is unreadable or malformed — tell the user instead of
+		// silently showing an empty host list.
+		log.Printf("[app] Failed to load SSH config from %q: %v", cfg.ConfigPath, loadErr)
+		app.startupToast = fmt.Sprintf("Could not load SSH config: %v", loadErr)
+	} else {
+		log.Printf("[app] Loaded %d host entries from %s (%d lint warnings)", len(hosts), cfg.ConfigPath, len(warnings))
 	}
 
-	return app, nil
+	app.applyTargetHost(hosts, contentH)
+	return app
+}
+
+// resolveBundle locates the OpenSSH bundle: an explicitly configured path is
+// validated first, then any discovered bundle is used as fallback. A nil
+// result means stui falls back to the system ssh on PATH.
+func resolveBundle(configuredPath string) *bundle.Bundle {
+	if configuredPath != "" {
+		b := bundle.New(configuredPath)
+		if valErr := b.Validate(); valErr == nil {
+			log.Printf("[app] Using custom OpenSSH bundle at %s", b.Root())
+			return b
+		} else {
+			log.Printf("[app] Configured bundlePath %q invalid (%v), trying bundle.Find()", configuredPath, valErr)
+		}
+	}
+	b, err := bundle.Find()
+	if err != nil {
+		log.Printf("[app] No OpenSSH bundle found (%v), using system PATH fallback", err)
+		return nil
+	}
+	log.Printf("[app] OpenSSH bundle resolved at: %s", b.Root())
+	return b
+}
+
+// loadSSHState loads hosts and lint warnings from the SSH config. Lint
+// problems are advisory (rendered in the host list) and never block startup;
+// only genuine load/list failures are returned as errors.
+func loadSSHState(path string) (hosts []sshconfig.HostEntry, warnings []sshconfig.ValidationWarning, err error) {
+	sshCfg, err := sshconfig.LoadConfig(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	hosts, err = sshconfig.ListHosts(sshCfg)
+	if err != nil {
+		return hosts, nil, err
+	}
+	warnings, _ = sshconfig.LintFile(path)
+	return hosts, warnings, nil
+}
+
+// applyTargetHost acts on a CLI-provided target host: connect when the host
+// is already known, otherwise append it to the SSH config, reload the host
+// list, and connect to it. Stays on the host list when neither succeeds.
+func (m *AppModel) applyTargetHost(hosts []sshconfig.HostEntry, contentH int) {
+	if m.Config.TargetHost == "" {
+		return
+	}
+	if matched := matchHost(hosts, m.Config.TargetHost); matched != nil {
+		m.SelectedHost = matched
+		m.ActiveScreen = ScreenConnecting
+		m.Connecting = connecting.New(*matched, m.Width, contentH)
+		m.Footer.SetState(helpfooter.ScreenConnecting)
+		log.Printf("[app] Target host %q matched in SSH config: %s", m.Config.TargetHost, matched.Alias)
+		return
+	}
+
+	log.Printf("[app] Target host %q was NOT found in SSH config %s (discovered %d hosts). Adding host to config...", m.Config.TargetHost, m.Config.ConfigPath, len(hosts))
+	newEntry, addErr := sshconfig.AppendHostToConfig(m.Config.ConfigPath, m.Config.TargetHost)
+	if addErr != nil {
+		log.Printf("[app] Failed to append host %q to SSH config: %v", m.Config.TargetHost, addErr)
+		return
+	}
+	if newEntry == nil {
+		return
+	}
+	// Reload configuration so the host list reflects the appended entry.
+	if reloaded, warnings, reloadErr := loadSSHState(m.Config.ConfigPath); reloadErr == nil {
+		hosts = reloaded
+		m.HostList.SetHosts(hosts)
+		m.HostList.SetWarnings(warnings)
+	}
+	// Prefer the fully resolved entry from the reloaded config when present.
+	if fresh := matchHost(hosts, newEntry.Alias); fresh != nil {
+		newEntry = fresh
+	}
+	m.SelectedHost = newEntry
+	m.ActiveScreen = ScreenConnecting
+	m.Connecting = connecting.New(*newEntry, m.Width, contentH)
+	m.Footer.SetState(helpfooter.ScreenConnecting)
+	log.Printf("[app] Added target host %q (%s) to config and queued connection", m.Config.TargetHost, newEntry.Alias)
 }
 
 // Init initializes the sub-models and starts background event listeners.
@@ -255,6 +275,11 @@ func (m *AppModel) Init() tea.Cmd {
 	log.Printf("[app] Program starting, active screen: %v", m.ActiveScreen)
 	cmds := []tea.Cmd{
 		m.HostList.Init(),
+	}
+
+	if m.startupToast != "" {
+		cmds = append(cmds, m.setToast(m.startupToast, true, 8*time.Second))
+		m.startupToast = ""
 	}
 
 	if m.Config.TargetHost != "" && m.SelectedHost != nil {
@@ -697,22 +722,28 @@ func (m *AppModel) ensureTmuxTicker() tea.Cmd {
 	return m.tmuxTickCmd()
 }
 
+// syncActivePointers aligns the SessionHub view with the active host's
+// session. Historically this also mirrored SelectedHost, ActiveSession,
+// SFTPClient and SFTPView onto AppModel; those mirrors were removed and all
+// call sites now read state through the Sessions map.
 func (m *AppModel) syncActivePointers() {
 	if m.ActiveHost != "" {
 		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
-			m.SelectedHost = &sess.Host
-			m.ActiveSession = sess.MasterSession
 			m.SessionHub = sess.SessionHub
-			m.SFTPClient = sess.SFTPClient
-			m.SFTPView = sess.SFTPView
-			return
 		}
 	}
-	if len(m.Sessions) == 0 {
-		m.SelectedHost = nil
-		m.ActiveSession = nil
-		m.SFTPClient = nil
+}
+
+// masterSessionFor returns the ControlMaster session tracked for host (or the
+// active host when host is empty), or nil when no session exists for it.
+func (m *AppModel) masterSessionFor(host string) *master.MasterSession {
+	if host == "" {
+		host = m.ActiveHost
 	}
+	if sess, ok := m.Sessions[host]; ok && sess != nil {
+		return sess.MasterSession
+	}
+	return nil
 }
 
 // Tabs returns the full list of navigable screen and server tabs.
@@ -1013,17 +1044,25 @@ func (m *AppModel) syncFooterState() {
 	}
 }
 
-func (m *AppModel) contentHeight() int {
-	m.syncFooterState()
-	footerH := m.Footer.Height()
+// contentHeightFor computes the content-area height for a terminal of the
+// given height: the tab header occupies one row and the footer footerH rows;
+// the result is floored at 5 rows. This is the single source of truth for
+// content geometry — both the live layout and the initial New() sizing use
+// it, so they can never drift apart.
+func contentHeightFor(terminalH, footerH int) int {
 	if footerH < 1 {
 		footerH = 1
 	}
-	h := m.Height - 1 - footerH // 1 line for header (tab bar), footerH lines for footer
+	h := terminalH - 1 - footerH
 	if h < 5 {
 		return 5
 	}
 	return h
+}
+
+func (m *AppModel) contentHeight() int {
+	m.syncFooterState()
+	return contentHeightFor(m.Height, m.Footer.Height())
 }
 
 func (m *AppModel) updateLayoutSizes() {
@@ -1031,7 +1070,6 @@ func (m *AppModel) updateLayoutSizes() {
 	m.HostList.SetSize(m.Width, contentH)
 	m.Connecting.SetSize(m.Width, contentH)
 	m.SessionHub.SetSize(m.Width, contentH)
-	m.SFTPView, _ = m.SFTPView.Update(tea.WindowSizeMsg{Width: m.Width, Height: contentH})
 	for _, sess := range m.Sessions {
 		sess.SessionHub.SetSize(m.Width, contentH)
 		sess.SFTPView, _ = sess.SFTPView.Update(tea.WindowSizeMsg{Width: m.Width, Height: contentH})
@@ -1148,10 +1186,6 @@ func (m *AppModel) startConnectCmd(host sshconfig.HostEntry) tea.Cmd {
 			}
 		}
 
-		m.mu.Lock()
-		m.ActiveSession = session
-		m.mu.Unlock()
-
 		// Start session in background
 		if err := session.Start(ctx, nil); err != nil {
 			log.Printf("[app] Error starting master session for %q: %v", host.Alias, err)
@@ -1204,7 +1238,7 @@ func (m *AppModel) isModalActive() bool {
 		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
 			return sess.SFTPView.IsModalOpen()
 		}
-		return m.SFTPView.IsModalOpen()
+		return false
 	}
 	return false
 }
@@ -1228,906 +1262,6 @@ func (m *AppModel) syncHostStates() {
 			m.HostList.SetHostState(h.Alias, desired)
 		}
 	}
-}
-
-// Update handles top-level routing of messages across screens.
-func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	model, cmd := m.update(msg)
-	app := model.(*AppModel)
-	app.syncHostStates()
-	return app, cmd
-}
-
-func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
-
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		m.Width = msg.Width
-		m.Height = msg.Height
-		m.Footer.SetWidth(msg.Width)
-		m.updateLayoutSizes()
-		m.HostList.SetHosts(m.HostList.Hosts())
-		m.syncActivePointers()
-
-	case SetToastMsg:
-		cmds = append(cmds, m.setToast(msg.Message, msg.IsError, msg.Timeout))
-
-	case ClearToastMsg:
-		if time.Now().After(m.ToastExpiry) {
-			m.ToastMessage = ""
-		}
-
-	case MasterStateMsg:
-		hostAlias := msg.Update.Host
-		log.Printf("[app] MasterStateMsg: host=%q state=%v err=%v", hostAlias, msg.Update.State, msg.Update.Err)
-		if msg.Update.State == master.StateConnected {
-			// Single-connection policy (defense in depth): if a session for a
-			// different host somehow came up while another is live, drop the
-			// older one so exactly one connection remains.
-			if _, isCurrent := m.Sessions[hostAlias]; !isCurrent && len(m.Sessions) > 0 {
-				if cmd := m.disconnectAllSessions(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
-			m.HostList.SetHostState(hostAlias, sshconfig.StateConnected)
-
-			// Find host entry
-			var hostEntry sshconfig.HostEntry
-			found := false
-			for _, h := range m.HostList.Hosts() {
-				if h.Alias == hostAlias {
-					hostEntry = h
-					found = true
-					break
-				}
-			}
-			if !found && m.SelectedHost != nil && m.SelectedHost.Alias == hostAlias {
-				hostEntry = *m.SelectedHost
-				found = true
-			}
-			if !found {
-				hostEntry = sshconfig.HostEntry{Alias: hostAlias}
-			}
-
-			session, _ := m.MasterManager.GetSession(hostAlias)
-			contentH := m.contentHeight()
-			hub := sessionhub.New(hostEntry, session, m.Width, contentH)
-			sess := &ServerSession{
-				Host:          hostEntry,
-				MasterSession: session,
-				SessionHub:    hub,
-				LastScreen:    ScreenSessionHub,
-			}
-			m.Sessions[hostAlias] = sess
-			hasAlias := false
-			for _, a := range m.SessionOrder {
-				if a == hostAlias {
-					hasAlias = true
-					break
-				}
-			}
-			if !hasAlias {
-				m.SessionOrder = append(m.SessionOrder, hostAlias)
-			}
-
-			m.ActiveHost = hostAlias
-			m.ActiveScreen = ScreenSessionHub
-			m.ActiveTabType = TabTypeSSHSession
-			m.syncActivePointers()
-			m.Footer.SetState(helpfooter.ScreenSessionHub)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Connected to %s", hostAlias), false, 3*time.Second))
-			if session != nil {
-				cmds = append(cmds, m.listenSessionStateCmd(session))
-				// Probe the host for tmux in the background; the result gates
-				// the tmux tab and the hub's [T] action.
-				bundlePath := ""
-				if m.Bundle != nil {
-					bundlePath = m.Bundle.Root()
-				}
-				cmds = append(cmds, shellrunner.DetectTmux(session, bundlePath))
-			}
-		} else if msg.Update.State == master.StateLost || msg.Update.State == master.StateDisconnected {
-			m.HostList.SetHostState(hostAlias, sshconfig.StateDisconnected)
-			if sess, ok := m.Sessions[hostAlias]; ok && sess != nil {
-				if sess.SFTPClient != nil {
-					_ = sess.SFTPClient.Close()
-					sess.SFTPClient = nil
-				}
-			}
-			// If the session was already removed (e.g. a deliberate disconnect
-			// as part of the single-connection policy), the late state event is
-			// just teardown noise — no user-facing error.
-			_, wasTracked := m.Sessions[hostAlias]
-			m.removeSession(hostAlias)
-			if m.ActiveScreen == ScreenConnecting && m.connectingHost == hostAlias {
-				errMsg := "Connection dropped"
-				if msg.Update.Err != nil {
-					errMsg = msg.Update.Err.Error()
-				}
-				// The attempt is over: leave the connecting screen instead of
-				// stranding the user on a dead spinner with no way out.
-				m.leaveConnectingScreen()
-				cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
-			} else if wasTracked {
-				cmds = append(cmds, m.setToast(fmt.Sprintf("Connection lost to %s", hostAlias), true, 5*time.Second))
-			}
-		} else {
-			// Intermediate states (e.g. Connecting): keep the state listener
-			// chain alive, otherwise the following StateConnected would never
-			// be consumed and the app would hang on the connecting screen.
-			if session, ok := m.MasterManager.GetSession(hostAlias); ok {
-				cmds = append(cmds, m.listenSessionStateCmd(session))
-			}
-		}
-
-	case connecting.ConnectionFailedMsg:
-		// connectToHostCmd failed before the master process even started
-		// (bad ssh binary, session creation error, ...). Without this the
-		// message was silently dropped and the connecting screen spun forever.
-		log.Printf("[app] Connection to %q failed to start: %v", msg.Host, msg.Err)
-		m.HostList.SetHostState(msg.Host, sshconfig.StateDisconnected)
-		errMsg := "connection failed"
-		if msg.Err != nil {
-			errMsg = msg.Err.Error()
-		}
-		if m.ActiveScreen == ScreenConnecting && m.connectingHost == msg.Host {
-			m.leaveConnectingScreen()
-		}
-		cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
-
-	case connecting.TerminalReadyMsg:
-		log.Printf("[app] Terminal attached for in-flight connection to %q", msg.Host)
-		if m.ActiveScreen == ScreenConnecting && m.connectingHost == msg.Host {
-			m.Connecting.SetTerminal(msg.Term)
-			cmds = append(cmds, m.listenTerminalEvents(msg.Term))
-			if session, ok := m.MasterManager.GetSession(msg.Host); ok {
-				cmds = append(cmds, m.listenSessionStateCmd(session))
-			}
-		}
-
-	case hostlist.ConnectMsg:
-		log.Printf("[app] User selected host to connect: %s", msg.Host.Alias)
-		// An attempt for this host is already in flight: stay on the
-		// connecting screen instead of restarting it. Restarting would
-		// cancel the in-progress ssh and fail with ErrAlreadyRunning.
-		if m.ActiveScreen == ScreenConnecting && m.connectingHost == msg.Host.Alias {
-			return m, nil
-		}
-		// If host is already connected, switch to its active screen directly
-		if sess, ok := m.Sessions[msg.Host.Alias]; ok && sess != nil {
-			m.ActiveHost = msg.Host.Alias
-			targetScreen := sess.LastScreen
-			if targetScreen != ScreenSFTP || sess.SFTPClient == nil {
-				targetScreen = ScreenSessionHub
-			}
-			m.ActiveScreen = targetScreen
-			m.syncActivePointers()
-			if targetScreen == ScreenSFTP {
-				m.Footer.SetState(helpfooter.ScreenSFTP)
-			} else {
-				m.Footer.SetState(helpfooter.ScreenSessionHub)
-			}
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Switched to active session for %s", msg.Host.Alias), false, 2*time.Second))
-			return m, tea.Batch(cmds...)
-		}
-
-		// Single-connection policy: stui keeps at most one live session. If
-		// the user picks a different host from the list, tear the existing
-		// connection down before starting the new attempt.
-		if cmd := m.disconnectAllSessions(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-
-		m.SelectedHost = &msg.Host
-		m.connectingHost = msg.Host.Alias
-		m.ActiveScreen = ScreenConnecting
-		m.Connecting = connecting.New(msg.Host, m.Width, m.contentHeight())
-		m.Footer.SetState(helpfooter.ScreenConnecting)
-		cmds = append(cmds, m.Connecting.Init(), m.startConnectCmd(msg.Host))
-
-	case hostlist.SaveHostMsg:
-		log.Printf("[app] Saving host entry %q (original=%q)", msg.Host.Alias, msg.OriginalAlias)
-		saved, err := sshconfig.SaveHostEntry(m.Config.ConfigPath, msg.Host, msg.OriginalAlias)
-		if err != nil {
-			log.Printf("[app] Error saving host %q: %v", msg.Host.Alias, err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to save host: %v", err), true, 4*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Host %q saved", saved.Alias), false, 3*time.Second))
-			cmds = append(cmds, m.HostList.ReloadCmd())
-		}
-
-	case hostlist.AssignIdentityMsg:
-		log.Printf("[app] Assigning identity %q to host %q", msg.IdentityPath, msg.Alias)
-		var err error
-		if msg.IdentityPath == "" {
-			cfg, loadErr := sshconfig.LoadConfig(m.Config.ConfigPath)
-			if loadErr != nil {
-				err = loadErr
-			} else if h, _ := sshconfig.FindHost(cfg, msg.Alias); h != nil {
-				h.IdentityFiles = nil
-				_, err = sshconfig.SaveHostEntry(m.Config.ConfigPath, *h, msg.Alias)
-			}
-		} else {
-			err = sshconfig.AssignIdentityToHost(m.Config.ConfigPath, msg.Alias, msg.IdentityPath)
-		}
-		if err != nil {
-			log.Printf("[app] Error assigning identity to host %q: %v", msg.Alias, err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to assign identity: %v", err), true, 4*time.Second))
-		} else {
-			if msg.IdentityPath == "" {
-				cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Cleared identity file for %s", msg.Alias), false, 3*time.Second))
-			} else {
-				cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Assigned %s to %s", msg.IdentityPath, msg.Alias), false, 3*time.Second))
-			}
-			cmds = append(cmds, m.HostList.ReloadCmd())
-		}
-
-	case hostlist.DeleteHostMsg:
-		log.Printf("[app] Deleting host entry %q", msg.Alias)
-		err := sshconfig.DeleteHostEntry(m.Config.ConfigPath, msg.Alias)
-		if err != nil {
-			log.Printf("[app] Error deleting host %q: %v", msg.Alias, err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to delete host: %v", err), true, 4*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Host %q deleted", msg.Alias), false, 3*time.Second))
-			cmds = append(cmds, m.HostList.ReloadCmd())
-		}
-
-	case hostlist.GenerateKeyMsg:
-		log.Printf("[app] Generating SSH key (type=%s, file=%s)", msg.Options.Type, msg.Options.Filename)
-		bundleRoot := ""
-		if m.Bundle != nil {
-			bundleRoot = m.Bundle.Root()
-		}
-
-		// Security key (-sk) generation requires an interactive terminal: the
-		// security key needs a physical touch and possibly PIN entry. Hand the
-		// TTY over to ssh-keygen and return to the TUI when it exits.
-		if sshkey.IsFIDOKeyType(msg.Options.Type) {
-			cmd, buildErr := sshkey.BuildKeyGenShellCmd(msg.Options, bundleRoot)
-			if buildErr != nil {
-				log.Printf("[app] Error building interactive keygen command: %v", buildErr)
-				cmds = append(cmds, m.setToast(fmt.Sprintf("Key generation failed: %v", buildErr), true, 5*time.Second))
-			} else {
-				return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-					return KeyGenFinishedMsg{Err: err, Options: msg.Options}
-				})
-			}
-			break
-		}
-
-		key, err := sshkey.GenerateKey(msg.Options, bundleRoot)
-		if err != nil {
-			log.Printf("[app] Error generating key: %v", err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Key generation failed: %v", err), true, 5*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Generated %s key: %s", key.ShortType, key.Path), false, 4*time.Second))
-			cmds = append(cmds, m.HostList.ReloadKeysCmd())
-		}
-
-	case hostlist.ImportYubiKeyMsg:
-		log.Printf("[app] Importing SSH keys from YubiKey in shell (mode=%s, targetDir=%s)", msg.Options.Mode, msg.Options.TargetDir)
-		bundleRoot := ""
-		if m.Bundle != nil {
-			bundleRoot = m.Bundle.Root()
-		}
-		cmd, err := sshkey.BuildImportYubiKeyShellCmd(msg.Options, bundleRoot)
-		if err != nil {
-			log.Printf("[app] Error building YubiKey import shell command: %v", err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to launch import shell: %v", err), true, 5*time.Second))
-		} else {
-			return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-				return ImportYubiKeyFinishedMsg{Err: err}
-			})
-		}
-
-	case ImportYubiKeyFinishedMsg:
-		log.Printf("[app] YubiKey import shell finished (err=%v)", msg.Err)
-		cmds = append(cmds, m.HostList.ReloadKeysCmd())
-		if msg.Err != nil {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("YubiKey import finished: %v", msg.Err), true, 4*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast("✓ YubiKey import finished", false, 4*time.Second))
-		}
-
-	case KeyGenFinishedMsg:
-		log.Printf("[app] Interactive security key generation finished (err=%v)", msg.Err)
-		cmds = append(cmds, m.HostList.ReloadKeysCmd())
-		if msg.Err != nil {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Security key generation failed: %v", msg.Err), true, 5*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Generated %s key: %s", sshkey.FormatShortType(msg.Options.Type), msg.Options.Filename), false, 4*time.Second))
-		}
-
-	case hostlist.DeleteKeyMsg:
-		log.Printf("[app] Deleting SSH key %q", msg.Path)
-		err := sshkey.DeleteKey(msg.Path)
-		if err != nil {
-			log.Printf("[app] Error deleting key %q: %v", msg.Path, err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to delete key: %v", err), true, 4*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast("✓ Key deleted", false, 3*time.Second))
-			cmds = append(cmds, m.HostList.ReloadKeysCmd())
-		}
-
-	case hostlist.CopyPublicKeyMsg:
-		log.Printf("[app] Copying public key to clipboard for %q", msg.Key.Path)
-		pubKeyStr := sshkey.GetPublicKeyForInsertion(msg.Key)
-		if pubKeyStr == "" {
-			cmds = append(cmds, m.setToast("No public key found for key", true, 3*time.Second))
-		} else {
-			err := sshkey.CopyToClipboard(pubKeyStr)
-			if err != nil {
-				log.Printf("[app] Error copying public key to clipboard: %v", err)
-				cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to copy public key: %v", err), true, 4*time.Second))
-			} else {
-				cmds = append(cmds, m.setToast(fmt.Sprintf("✓ Copied %s public key to clipboard", msg.Key.ShortType), false, 3*time.Second))
-			}
-		}
-
-	case hostlist.LoadKeyToAgentMsg:
-		log.Printf("[app] Loading SSH key %q to agent", msg.Path)
-		bundleRoot := ""
-		if m.Bundle != nil {
-			bundleRoot = m.Bundle.Root()
-		}
-		err := sshkey.AddKeyToAgent(msg.Path, bundleRoot)
-		if err != nil {
-			log.Printf("[app] Error loading key to agent: %v", err)
-			cmds = append(cmds, m.setToast(fmt.Sprintf("ssh-add error: %v", err), true, 4*time.Second))
-		} else {
-			cmds = append(cmds, m.setToast("✓ Key loaded into ssh-agent", false, 3*time.Second))
-			cmds = append(cmds, m.HostList.ReloadKeysCmd())
-		}
-
-	case connecting.CancelConnectMsg:
-		log.Printf("[app] User canceled connecting to host: %s", msg.Host)
-		m.mu.Lock()
-		if cancel, ok := m.connectCancels[msg.Host]; ok {
-			// Cancelling the context kills the ssh process via
-			// exec.CommandContext; this never blocks.
-			cancel()
-			delete(m.connectCancels, msg.Host)
-		}
-		m.mu.Unlock()
-
-		// MasterManager.Stop waits for process termination and can block for
-		// seconds on a hung ssh; run it off the UI loop so esc/q feels instant.
-		if msg.Host != "" {
-			mgr := m.MasterManager
-			host := msg.Host
-			cmds = append(cmds, func() tea.Msg {
-				_ = mgr.Stop(host)
-				return nil
-			})
-		}
-
-		m.HostList.SetHostState(msg.Host, sshconfig.StateDisconnected)
-		m.leaveConnectingScreen()
-		cmds = append(cmds, m.setToast("Connection cancelled", false, 2*time.Second))
-
-	case sessionhub.OpenShellMsg:
-		log.Printf("[app] Opening embedded shell for host %q (socket=%s)", msg.Host, msg.SocketPath)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			return m, m.openEmbeddedShell(sess)
-		}
-		return m, nil
-
-	case sessionhub.OpenTmuxMsg:
-		log.Printf("[app] Opening embedded tmux for host %q (socket=%s)", msg.Host, msg.SocketPath)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			return m, m.openTmuxShell(sess)
-		}
-		return m, nil
-
-	case tmuxTickMsg:
-		// Periodic refresh of the remote tmux session list. The ticker stops
-		// itself once no session has a live tmux client anymore; opening a
-		// tmux tab re-arms it via ensureTmuxTicker.
-		active := false
-		for _, sess := range m.Sessions {
-			if sess != nil && sess.Tmux != nil && !sess.Tmux.Exited() {
-				active = true
-				cmds = append(cmds, shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()))
-			}
-		}
-		if active {
-			cmds = append(cmds, m.tmuxTickCmd())
-		} else {
-			m.tmuxTickerOn = false
-		}
-
-	case shellrunner.TmuxSessionsMsg:
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			if msg.Err != nil {
-				log.Printf("[app] Failed to list tmux sessions on %q: %v", msg.Host, msg.Err)
-				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux session list failed: %v", msg.Err), true, 4*time.Second))
-			} else {
-				sess.TmuxSessions = msg.Sessions
-				// Keep the menu highlight inside a possibly shrunk list.
-				if m.tmuxMenu && m.tmuxMenuIdx >= len(msg.Sessions) && len(msg.Sessions) > 0 {
-					m.tmuxMenuIdx = len(msg.Sessions) - 1
-				}
-				// Self-heal the tracked current session: if it vanished
-				// (closed outside stui), fall back to the first entry.
-				found := false
-				for _, s := range msg.Sessions {
-					if s == sess.TmuxCurrent {
-						found = true
-						break
-					}
-				}
-				if !found && len(msg.Sessions) > 0 {
-					sess.TmuxCurrent = msg.Sessions[0]
-				}
-			}
-		}
-
-	case shellrunner.TmuxActionResultMsg:
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			if msg.Err != nil {
-				log.Printf("[app] tmux action failed on %q: %v", msg.Host, msg.Err)
-				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux: %v", msg.Err), true, 4*time.Second))
-			} else if msg.Current != "" {
-				sess.TmuxCurrent = msg.Current
-			}
-			// Refresh the session row after every action.
-			cmds = append(cmds, shellrunner.ListTmuxSessions(sess.MasterSession, m.bundlePath()))
-		}
-
-	case shellrunner.TmuxAvailableMsg:
-		log.Printf("[app] tmux probe result for host %q: available=%v", msg.Host, msg.Available)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			sess.TmuxSupported = msg.Available
-			sess.SessionHub.SetTmuxSupported(msg.Available)
-			if m.ActiveHost == msg.Host {
-				m.syncActivePointers()
-				m.syncFooterState()
-			}
-			if msg.Available {
-				cmds = append(cmds, m.setToast(fmt.Sprintf("tmux detected on %s — press T for a persistent session", msg.Host), false, 4*time.Second))
-			}
-		}
-
-	case shellrunner.TerminalOutputMsg:
-		// Terminal content changed; the next View render picks it up.
-		cmds = append(cmds, m.listenTerminalEvents(msg.Term))
-
-	case shellrunner.TerminalExitedMsg:
-		log.Printf("[app] Embedded shell finished for host %q (detached=%v, err=%v)", msg.Host, msg.Detached, msg.Err)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			if sess.Shell == msg.Shell {
-				sess.Shell = nil
-			}
-			if sess.Tmux == msg.Shell {
-				sess.Tmux = nil
-				sess.TmuxSessions = nil
-			}
-		}
-		if m.ActiveHost == msg.Host && (m.ActiveTabType == TabTypeSSHShell || m.ActiveTabType == TabTypeTmux) {
-			m.ActiveTabType = TabTypeSSHSession
-			m.Footer.SetState(helpfooter.ScreenSessionHub)
-		}
-		if msg.Detached {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Detached from shell on %s", msg.Host), false, 2*time.Second))
-		} else {
-			bundlePath := ""
-			if m.ActiveSession != nil && m.ActiveSession.Bundle() != nil {
-				bundlePath = m.ActiveSession.Bundle().Root()
-			} else if m.Bundle != nil {
-				bundlePath = m.Bundle.Root()
-			}
-			checkCmd := shellrunner.HandleShellFinished(
-				shellrunner.ShellFinishedMsg{Host: msg.Host, Err: msg.Err},
-				m.ActiveSession, bundlePath,
-			)
-			if checkCmd != nil {
-				cmds = append(cmds, checkCmd)
-			}
-		}
-
-	case shellrunner.ShellFinishedMsg:
-		log.Printf("[app] Interactive shell finished for host %q (err=%v)", msg.Host, msg.Err)
-		m.ActiveTabType = TabTypeSSHSession
-		bundlePath := ""
-		if m.ActiveSession != nil && m.ActiveSession.Bundle() != nil {
-			bundlePath = m.ActiveSession.Bundle().Root()
-		} else if m.Bundle != nil {
-			bundlePath = m.Bundle.Root()
-		}
-		if checkCmd := shellrunner.HandleShellFinished(msg, m.ActiveSession, bundlePath); checkCmd != nil {
-			cmds = append(cmds, checkCmd)
-		}
-
-	case shellrunner.ShellDropDetectedMsg:
-		log.Printf("[app] Drop detected after shell exit for host %q: %v", msg.Host, msg.Err)
-		m.HostList.SetHostState(msg.Host, sshconfig.StateLost)
-		cmds = append(cmds, m.setToast(fmt.Sprintf("Master connection to %s dropped", msg.Host), true, 5*time.Second))
-
-	case sessionhub.LaunchSFTPMsg:
-		log.Printf("[app] Launching/Switching SFTP session for host %q (socket=%s)", msg.Host, msg.SocketPath)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			m.ActiveHost = msg.Host
-			sess.LastScreen = ScreenSFTP
-			if sess.SFTPClient != nil {
-				m.ActiveScreen = ScreenSFTP
-				m.syncActivePointers()
-				m.Footer.SetState(helpfooter.ScreenSFTP)
-				return m, nil
-			}
-		}
-		cmds = append(cmds, m.launchSFTPCmd(msg.Host, msg.SocketPath, msg.Session))
-
-	case sftpview.SwitchToSSHPaneMsg:
-		hostAlias := msg.Host
-		if hostAlias == "" {
-			hostAlias = m.ActiveHost
-		}
-		log.Printf("[app] Switching to SSH session pane from SFTP for host %q", hostAlias)
-		m.ActiveHost = hostAlias
-		m.ActiveScreen = ScreenSessionHub
-		m.ActiveTabType = TabTypeSSHSession
-		if sess, ok := m.Sessions[hostAlias]; ok && sess != nil {
-			sess.LastScreen = ScreenSessionHub
-		}
-		m.syncActivePointers()
-		m.Footer.SetState(helpfooter.ScreenSessionHub)
-
-	case sftpview.OpenShellFromSFTPMsg:
-		hostAlias := msg.Host
-		if hostAlias == "" {
-			hostAlias = m.ActiveHost
-		}
-		log.Printf("[app] Opening embedded shell directly from SFTP pane for host %q", hostAlias)
-		if sess, ok := m.Sessions[hostAlias]; ok && sess != nil {
-			return m, m.openEmbeddedShell(sess)
-		}
-		return m, nil
-
-	case SFTPClientReadyMsg:
-		log.Printf("[app] SFTP client ready for host %q", msg.Host)
-		sess, ok := m.Sessions[msg.Host]
-		if !ok || sess == nil {
-			sess = &ServerSession{
-				Host:       sshconfig.HostEntry{Alias: msg.Host},
-				LastScreen: ScreenSFTP,
-			}
-			m.Sessions[msg.Host] = sess
-			hasHost := false
-			for _, a := range m.SessionOrder {
-				if a == msg.Host {
-					hasHost = true
-					break
-				}
-			}
-			if !hasHost {
-				m.SessionOrder = append(m.SessionOrder, msg.Host)
-			}
-		}
-		sess.SFTPClient = msg.Client
-		sess.SFTPView = sftpview.New(msg.Client.Client, msg.Host, "", "", m.Width, m.contentHeight())
-		sess.HasSFTP = true
-		sess.LastScreen = ScreenSFTP
-
-		m.ActiveHost = msg.Host
-		m.ActiveScreen = ScreenSFTP
-		m.ActiveTabType = TabTypeSFTP
-		m.syncActivePointers()
-		m.Footer.SetState(helpfooter.ScreenSFTP)
-		cmds = append(cmds, sess.SFTPView.Init())
-
-	case SFTPClientErrorMsg:
-		log.Printf("[app] SFTP client error for host %q: %v", msg.Host, msg.Err)
-		cmds = append(cmds, m.setToast(fmt.Sprintf("Failed to launch SFTP: %v", msg.Err), true, 5*time.Second))
-
-	case sftpview.CloseSFTPMsg:
-		hostAlias := msg.Host
-		if hostAlias == "" {
-			hostAlias = m.ActiveHost
-		}
-		log.Printf("[app] Closing SFTP view for host %q", hostAlias)
-		if sess, ok := m.Sessions[hostAlias]; ok && sess != nil {
-			if sess.SFTPClient != nil {
-				_ = sess.SFTPClient.Close()
-				sess.SFTPClient = nil
-			}
-			sess.HasSFTP = false
-			sess.LastScreen = ScreenSessionHub
-		}
-		m.ActiveScreen = ScreenSessionHub
-		m.ActiveTabType = TabTypeSSHSession
-		m.syncActivePointers()
-		m.Footer.SetState(helpfooter.ScreenSessionHub)
-
-	case sessionhub.DisconnectMsg:
-		log.Printf("[app] Disconnecting from host %q", msg.Host)
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			if sess.SFTPClient != nil {
-				_ = sess.SFTPClient.Close()
-				sess.SFTPClient = nil
-			}
-		}
-		_ = m.MasterManager.Stop(msg.Host)
-		m.HostList.SetHostState(msg.Host, sshconfig.StateDisconnected)
-		m.removeSession(msg.Host)
-		cmds = append(cmds, m.setToast(fmt.Sprintf("Disconnected from %s", msg.Host), false, 3*time.Second))
-
-	case sessionhub.BackToHostListMsg:
-		log.Printf("[app] Returning to host list view")
-		m.ActiveScreen = ScreenHostList
-		m.Footer.SetState(helpfooter.ScreenHostList)
-
-	case NextScreenMsg, sessionhub.NextScreenMsg, sftpview.NextScreenMsg:
-		return m, m.NextTab()
-
-	case PrevScreenMsg, sessionhub.PrevScreenMsg, sftpview.PrevScreenMsg:
-		return m, m.PrevTab()
-
-	case SwitchToTabMsg:
-		tabs := m.Tabs()
-		for _, t := range tabs {
-			if t.Index == msg.Index {
-				return m, m.SwitchToTab(t)
-			}
-		}
-		if msg.Index >= 0 && msg.Index < len(tabs) {
-			return m, m.SwitchToTab(tabs[msg.Index])
-		}
-
-	case SwitchToHostScreenMsg:
-		if msg.Screen == ScreenHostList {
-			m.ActiveScreen = ScreenHostList
-			m.Footer.SetState(helpfooter.ScreenHostList)
-			return m, nil
-		}
-		if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
-			m.ActiveHost = msg.Host
-			m.ActiveScreen = msg.Screen
-			sess.LastScreen = msg.Screen
-			m.syncActivePointers()
-			if msg.Screen == ScreenSFTP {
-				m.Footer.SetState(helpfooter.ScreenSFTP)
-			} else {
-				m.Footer.SetState(helpfooter.ScreenSessionHub)
-			}
-		}
-
-	case tea.MouseMsg:
-		// Left-click on the header row (y == 0) activates the tab beneath the
-		// pointer. The header is never part of the embedded terminal pane
-		// (which starts below it), so the event does not fall through.
-		if msg.Y == 0 && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-			if tab, ok := m.headerTabAt(msg.X); ok && !tab.IsActive {
-				log.Printf("[app] mouse-selected tab %d (%s) on host %q", tab.Index, tab.Title, m.ActiveHost)
-				return m, m.SwitchToTab(tab)
-			}
-			return m, nil
-		}
-		// Left-click on the tmux session bar (the row directly below the
-		// header on the tmux tab) attaches the embedded client to the clicked
-		// session. The terminal pane starts below the bar, so the event never
-		// falls through.
-		if m.ActiveTabType == TabTypeTmux && msg.Y == tmuxBarRow &&
-			msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-			if !m.tmuxMenu && !m.tmuxDialog {
-				if sess := m.Sessions[m.ActiveHost]; sess != nil && sess.Tmux != nil {
-					if name, ok := m.tmuxBarSessionAt(sess, msg.X); ok && name != sess.TmuxCurrent {
-						log.Printf("[app] mouse-attached to tmux session %q on host %q", name, sess.Host.Alias)
-						return m, tea.Batch(
-							shellrunner.SwitchTmuxSession(sess.MasterSession, m.bundlePath(), name),
-							m.listenShellCmd(sess.Tmux),
-						)
-					}
-				}
-				return m, nil
-			}
-		}
-		return m.handleTerminalMouse(msg)
-
-	case tea.KeyMsg:
-		// While the "new tmux session" name dialog is open it owns all
-		// keyboard input — nothing reaches the embedded terminal or the
-		// global shortcuts.
-		if m.tmuxDialog {
-			switch msg.String() {
-			case "esc":
-				m.closeTmuxNameDialog()
-				return m, nil
-			case "enter":
-				sess := m.Sessions[m.ActiveHost]
-				cmd, _ := m.submitTmuxNameDialog(sess)
-				return m, cmd
-			}
-			var cmd tea.Cmd
-			m.tmuxInput, cmd = m.tmuxInput.Update(msg)
-			return m, cmd
-		}
-
-		// While the tmux session menu (F5) is open, navigation keys move the
-		// highlight and Enter attaches; nothing reaches the embedded terminal.
-		if m.tmuxMenu {
-			sess := m.Sessions[m.ActiveHost]
-			switch msg.String() {
-			case "esc", "q", "f5":
-				m.tmuxMenu = false
-				if sess != nil && sess.Tmux != nil {
-					return m, m.listenShellCmd(sess.Tmux)
-				}
-				return m, nil
-			case "w", "up", "a", "left":
-				m.tmuxMenuMove(sess, -1)
-				return m, nil
-			case "s", "down", "d", "right":
-				m.tmuxMenuMove(sess, 1)
-				return m, nil
-			case "enter":
-				m.tmuxMenu = false
-				if sess == nil {
-					return m, nil
-				}
-				name := m.tmuxMenuSelection(sess)
-				if name == "" || name == sess.TmuxCurrent || sess.Tmux == nil {
-					return m, nil
-				}
-				return m, tea.Batch(
-					shellrunner.SwitchTmuxSession(sess.MasterSession, m.bundlePath(), name),
-					m.listenShellCmd(sess.Tmux),
-				)
-			}
-			return m, nil
-		}
-
-		// When an embedded terminal (shell or tmux) is focused, route all keys
-		// to the PTY. F12 detaches it (leaving the SSH master connection alive).
-		if sess, sh, ok := m.activeEmbeddedShell(); ok {
-			if msg.String() == "f12" {
-				log.Printf("[app] F12 pressed: suspending embedded terminal for host %q", m.ActiveHost)
-				sh.Detach()
-				// Jump straight to this host's SSH session tab (the one shown
-				// as tab 3 in the header). The terminal keeps running in the
-				// background; re-entering its tab resumes it.
-				for _, t := range m.Tabs() {
-					if t.Type == TabTypeSSHSession && t.Host == m.ActiveHost {
-						cmd := m.setToast(fmt.Sprintf("Detached from %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
-						return m, tea.Batch(cmd, m.SwitchToTab(t))
-					}
-				}
-				return m, m.setToast(fmt.Sprintf("Detached from %s — session kept alive", sess.Host.Alias), false, 3*time.Second)
-			}
-			// The tmux tab intercepts the session-switcher keys before they
-			// reach the remote tmux client.
-			if m.ActiveTabType == TabTypeTmux {
-				switch msg.String() {
-				case "f5":
-					return m, m.openTmuxMenu(sess)
-				case "f6":
-					if sess.TmuxCurrent != "" {
-						return m, m.openTmuxNameDialog(sess.TmuxCurrent)
-					}
-					return m, nil
-				case "f7":
-					return m, tea.Batch(m.tmuxSwitchBy(sess, -1), m.listenShellCmd(sh))
-				case "f8":
-					return m, m.openTmuxNameDialog("")
-				case "f9":
-					return m, tea.Batch(m.tmuxSwitchBy(sess, 1), m.listenShellCmd(sh))
-				case "f10":
-					return m, tea.Batch(m.tmuxCloseCurrent(sess), m.listenShellCmd(sh))
-				}
-			}
-			if b := shellrunner.KeyToBytes(msg); len(b) > 0 {
-				sh.WriteInput(b)
-			}
-			return m, m.listenShellCmd(sh)
-		}
-
-		switch msg.String() {
-		case "ctrl+c":
-			_ = m.Shutdown()
-			return m, tea.Quit
-
-		case "q":
-			if m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() {
-				_ = m.Shutdown()
-				return m, tea.Quit
-			}
-
-		case "?", "h", "H":
-			if (m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !m.HostList.IsFiltering()) || m.ActiveScreen == ScreenSessionHub {
-				m.Footer.ToggleShowAll()
-				m.updateLayoutSizes()
-				return m, nil
-			}
-
-		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-			// Direct tab navigation by number (e.g. '1' -> Hosts, '5' -> SFTP).
-			if !m.isModalActive() && (m.ActiveScreen != ScreenHostList || !m.HostList.IsFiltering()) {
-				tabNum := int(msg.Runes[0] - '0')
-				tabs := m.Tabs()
-				for _, t := range tabs {
-					if t.Index == tabNum {
-						return m, m.SwitchToTab(t)
-					}
-				}
-			}
-		}
-	}
-
-	// Screen-specific message delegation
-	switch m.ActiveScreen {
-	case ScreenHostList:
-		var cmd tea.Cmd
-		if _, ok := msg.(tea.WindowSizeMsg); ok {
-			m.HostList, cmd = m.HostList.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-		} else {
-			m.HostList, cmd = m.HostList.Update(msg)
-		}
-		if cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-
-	case ScreenConnecting:
-		var cmd tea.Cmd
-		if _, ok := msg.(tea.WindowSizeMsg); ok {
-			m.Connecting, cmd = m.Connecting.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-		} else {
-			m.Connecting, cmd = m.Connecting.Update(msg)
-		}
-		if cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-
-	case ScreenSessionHub:
-		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
-			var cmd tea.Cmd
-			if _, ok := msg.(tea.WindowSizeMsg); ok {
-				sess.SessionHub, cmd = sess.SessionHub.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-			} else {
-				sess.SessionHub, cmd = sess.SessionHub.Update(msg)
-			}
-			m.SessionHub = sess.SessionHub
-			if cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		} else {
-			var cmd tea.Cmd
-			if _, ok := msg.(tea.WindowSizeMsg); ok {
-				m.SessionHub, cmd = m.SessionHub.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-			} else {
-				m.SessionHub, cmd = m.SessionHub.Update(msg)
-			}
-			if cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-
-	case ScreenSFTP:
-		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
-			var cmd tea.Cmd
-			if _, ok := msg.(tea.WindowSizeMsg); ok {
-				sess.SFTPView, cmd = sess.SFTPView.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-			} else {
-				sess.SFTPView, cmd = sess.SFTPView.Update(msg)
-			}
-			m.SFTPView = sess.SFTPView
-			if cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		} else {
-			var cmd tea.Cmd
-			if _, ok := msg.(tea.WindowSizeMsg); ok {
-				m.SFTPView, cmd = m.SFTPView.Update(tea.WindowSizeMsg{Width: m.Width, Height: m.contentHeight()})
-			} else {
-				m.SFTPView, cmd = m.SFTPView.Update(msg)
-			}
-			if cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-	}
-
-	return m, tea.Batch(cmds...)
 }
 
 func (m *AppModel) launchSFTPCmd(host, socketPath string, session *master.MasterSession) tea.Cmd {
@@ -2204,8 +1338,6 @@ func (m *AppModel) View() string {
 	case ScreenSFTP:
 		if sess, ok := m.Sessions[m.ActiveHost]; ok && sess != nil {
 			b.WriteString(sess.SFTPView.View())
-		} else {
-			b.WriteString(m.SFTPView.View())
 		}
 	}
 	b.WriteString("\n")
@@ -2401,6 +1533,12 @@ func (m *AppModel) renderFooter() string {
 }
 
 // Shutdown gracefully terminates all active connections and cleans up resources.
+// Shutdown releases every resource stui holds: connect contexts, embedded
+// shells, SFTP clients, master sessions, and the control-socket directory.
+// It is idempotent. Callers must invoke it from a single goroutine — either
+// the Bubble Tea loop (ctrl+c/q) or the caller after p.Run() has returned;
+// the model's mutable state is not synchronized against concurrent Update
+// calls (only m.mu and the shutdown flag are).
 func (m *AppModel) Shutdown() error {
 	m.mu.Lock()
 	if m.shutdown {
@@ -2410,10 +1548,12 @@ func (m *AppModel) Shutdown() error {
 	m.shutdown = true
 	log.Printf("[app] Shutting down application and active master sessions...")
 
-	for host, cancel := range m.connectCancels {
+	// Cancelling the contexts kills the ssh processes via
+	// exec.CommandContext; this never blocks.
+	for _, cancel := range m.connectCancels {
 		cancel()
-		delete(m.connectCancels, host)
 	}
+	m.connectCancels = make(map[string]context.CancelFunc)
 	m.mu.Unlock()
 
 	var errs []error
@@ -2442,10 +1582,6 @@ func (m *AppModel) Shutdown() error {
 			sess.SFTPClient = nil
 		}
 	}
-	if m.SFTPClient != nil {
-		_ = m.SFTPClient.Close()
-		m.SFTPClient = nil
-	}
 
 	// 2. Stop all MasterSessions
 	if m.MasterManager != nil {
@@ -2464,6 +1600,22 @@ func (m *AppModel) Shutdown() error {
 		return errors.Join(errs...)
 	}
 	log.Printf("[app] Application shutdown complete")
+	return nil
+}
+
+// findHost returns a copy of the first host entry whose alias matches the
+// target case-insensitively (SSH aliases are case-insensitive), or nil.
+func findHost(hosts []sshconfig.HostEntry, target string) *sshconfig.HostEntry {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return nil
+	}
+	for _, host := range hosts {
+		if strings.EqualFold(host.Alias, trimmed) {
+			h := host
+			return &h
+		}
+	}
 	return nil
 }
 

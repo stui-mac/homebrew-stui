@@ -27,10 +27,7 @@ func connectedBadgesInView(t *testing.T, app *AppModel) int {
 func setupTwoConnected(t *testing.T) *AppModel {
 	t.Helper()
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath, Version: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath, Version: "test"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	app.Sessions["prod-server"] = &ServerSession{Host: sshconfig.HostEntry{Alias: "prod-server"}}

@@ -48,10 +48,7 @@ func TestAppModel_CreationAndInit(t *testing.T) {
 		Version:    "v1.0.0-test",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -86,10 +83,7 @@ func TestAppModel_TargetHostStartup(t *testing.T) {
 		TargetHost: "prod-server",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -110,10 +104,7 @@ func TestAppModel_TargetHostNotFound_AddsToExistingConfig(t *testing.T) {
 		TargetHost: "missing-server",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -158,10 +149,7 @@ func TestAppModel_TargetHostNotFound_CreatesNewConfigFile(t *testing.T) {
 		TargetHost: "deployer@10.50.0.1:8022",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -200,10 +188,7 @@ func TestAppModel_ScreenTransitions(t *testing.T) {
 		Version:    "v1.0.0",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -258,10 +243,7 @@ func TestAppModel_WindowResizeAndReflow(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -281,10 +263,7 @@ func TestAppModel_Toasts(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -317,10 +296,7 @@ func TestAppModel_ShellDropHandling(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -339,10 +315,7 @@ func TestAppModel_ShutdownIdempotent(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 
 	// Multiple calls to Shutdown should not panic or error
 	if err := app.Shutdown(); err != nil {
@@ -357,10 +330,7 @@ func TestAppModel_CopyPublicKeyMsg(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -385,10 +355,7 @@ func TestAppModel_DisconnectAndQuickReconnect(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -416,8 +383,8 @@ func TestAppModel_DisconnectAndQuickReconnect(t *testing.T) {
 	if app.ActiveScreen != ScreenHostList {
 		t.Fatalf("expected ScreenHostList after disconnect, got %d", app.ActiveScreen)
 	}
-	if app.ActiveSession != nil {
-		t.Fatalf("expected ActiveSession to be nil after disconnect")
+	if len(app.Sessions) != 0 {
+		t.Fatalf("expected no sessions after disconnect, got %d", len(app.Sessions))
 	}
 
 	// 4. Quick reconnect immediately
@@ -442,10 +409,7 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -472,8 +436,8 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 	if app.ActiveScreen != ScreenSFTP {
 		t.Fatalf("expected ScreenSFTP after SFTPClientReadyMsg, got %d", app.ActiveScreen)
 	}
-	if app.SFTPClient != mockSFTPClient {
-		t.Fatalf("expected SFTPClient to be set on AppModel")
+	if app.Sessions["prod-server"] == nil || app.Sessions["prod-server"].SFTPClient != mockSFTPClient {
+		t.Fatalf("expected SFTPClient to be set on the session")
 	}
 
 	// 3. Switch back to SSH pane via SwitchToSSHPaneMsg
@@ -482,7 +446,7 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 		t.Fatalf("expected ScreenSessionHub after SwitchToSSHPaneMsg, got %d", app.ActiveScreen)
 	}
 	// Verify SFTPClient is still retained
-	if app.SFTPClient == nil {
+	if app.Sessions["prod-server"] == nil || app.Sessions["prod-server"].SFTPClient == nil {
 		t.Fatalf("expected SFTPClient to be retained across pane switches")
 	}
 
@@ -518,7 +482,7 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 	if !sshTabFound {
 		t.Fatal("expected prod-server SSH tab to exist")
 	}
-	if app.SFTPClient != nil {
+	if app.Sessions["prod-server"] != nil && app.Sessions["prod-server"].SFTPClient != nil {
 		t.Fatalf("expected SFTPClient to be cleared after CloseSFTPMsg")
 	}
 }
@@ -527,10 +491,7 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -627,10 +588,7 @@ func TestAppModel_TabsWhenNotConnected(t *testing.T) {
 		Version:    "v1.0.0-test",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -672,10 +630,7 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{ConfigPath: cfgPath}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -719,10 +674,7 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 
 func TestAppModel_TmuxSessionSwitcher(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
@@ -777,10 +729,7 @@ func TestAppModel_TmuxSessionSwitcher(t *testing.T) {
 
 func TestAppModel_TmuxNameDialog(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
@@ -830,10 +779,7 @@ func TestAppModel_TmuxNameDialog(t *testing.T) {
 
 func TestAppModel_TmuxRenameDialog(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
@@ -878,10 +824,7 @@ func TestAppModel_TmuxRenameDialog(t *testing.T) {
 
 func TestAppModel_TmuxSessionListTicker(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
@@ -919,10 +862,7 @@ func TestAppModel_TmuxSessionListTicker(t *testing.T) {
 
 func TestAppModel_TmuxSessionMenu(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
@@ -1000,10 +940,7 @@ func TestAppModel_WindowResize(t *testing.T) {
 		Version:    "v1.0.0-test",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -1037,10 +974,7 @@ func TestAppModel_HelpToggleAndKeyListFooter(t *testing.T) {
 		Version:    "v1.0.0-test",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -1086,10 +1020,7 @@ func TestAppModel_ImportYubiKeyMsg(t *testing.T) {
 		Version:    "v1.0.0-test",
 	}
 
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(cfg)
 	defer func() {
 		_ = app.Shutdown()
 	}()
@@ -1130,10 +1061,7 @@ func TestAppModel_ImportYubiKeyMsg(t *testing.T) {
 // cancelling the attempt instead of stranding the user on the spinner.
 func TestAppModel_ConnectAbortAndHangup(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
-	app, err := New(AppConfig{ConfigPath: cfgPath})
-	if err != nil {
-		t.Fatalf("failed to create AppModel: %v", err)
-	}
+	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
 	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}

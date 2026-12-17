@@ -48,5 +48,3 @@ func TestMain_VersionFlag(t *testing.T) {
 		t.Errorf("expected version output to contain 'stui v0.1.0', got %q", string(out))
 	}
 }
-
-

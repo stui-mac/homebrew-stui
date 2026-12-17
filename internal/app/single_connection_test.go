@@ -35,10 +35,7 @@ Host beta
 }
 
 func TestSingleConnectionPolicyDisconnectsExistingSession(t *testing.T) {
-	app, err := New(AppConfig{ConfigPath: createLoopbackSSHConfig(t), Version: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	app := New(AppConfig{ConfigPath: createLoopbackSSHConfig(t), Version: "test"})
 	t.Cleanup(func() { _ = app.Shutdown() })
 
 	// alpha comes up as a live session.

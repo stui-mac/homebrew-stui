@@ -83,33 +83,32 @@ func main() {
 		TargetHost: targetHost,
 	}
 
-	appModel, err := app.New(cfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing stui: %v\n", err)
-		os.Exit(1)
-	}
+	appModel := app.New(cfg)
 
-	// Ensure cleanup is executed on unhandled exit / panic / normal completion
+	// Ensure cleanup is executed on unhandled exit / panic / normal completion.
+	// Shutdown always runs here, on the main goroutine after Run returns, so
+	// it never touches model state concurrently with the UI's Update loop.
 	defer func() {
 		_ = appModel.Shutdown()
 	}()
 
-	// 4. Trap OS signals for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		sig := <-sigChan
-		log.Printf("Received termination signal %v, shutting down...", sig)
-		_ = appModel.Shutdown()
-		os.Exit(0)
-	}()
-
-	// 5. Run Bubble Tea Program
+	// 4. Run Bubble Tea Program
 	p := tea.NewProgram(
 		appModel,
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)
+
+	// Trap OS signals for graceful shutdown: ask the program to quit and let
+	// the deferred Shutdown above do the cleanup once Run returns.
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigChan)
+	go func() {
+		sig := <-sigChan
+		log.Printf("Received termination signal %v, requesting quit...", sig)
+		p.Send(tea.Quit())
+	}()
 
 	if _, err := p.Run(); err != nil {
 		log.Printf("Error running stui: %v", err)
