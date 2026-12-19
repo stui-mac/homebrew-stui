@@ -45,6 +45,7 @@ const (
 	DialogImportYubiKey
 	DialogPickIdentity
 	DialogAssignKey
+	DialogError
 )
 
 // Model represents the Host and Key Management component.
@@ -69,6 +70,11 @@ type Model struct {
 	yubiKeyDialog      ImportYubiKeyDialog
 	pickIdentityDialog PickIdentityDialog
 	assignKeyDialog    AssignKeyToHostDialog
+	errorDialog        ErrorDialog
+
+	// returnToDialogAfterError remembers which dialog to restore once the
+	// error dialog is dismissed (e.g. back to the host form with input intact).
+	returnToDialogAfterError DialogState
 
 	width  int
 	height int
@@ -452,6 +458,15 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	switch m.activeDialog {
 	case DialogHostForm:
 		done, entry, cmd := m.hostDialog.Update(msg)
+		if m.hostDialog.validationErr != nil {
+			// Form validation failed (e.g. alias contains spaces): show the
+			// error dialog and return to the form afterwards so input is kept.
+			m.errorDialog = NewErrorDialog("Invalid Host Alias", m.hostDialog.validationErr.Error())
+			m.hostDialog.validationErr = nil
+			m.returnToDialogAfterError = DialogHostForm
+			m.activeDialog = DialogError
+			return m, cmd
+		}
 		if done {
 			m.activeDialog = DialogNone
 			if entry != nil {
@@ -462,6 +477,17 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+
+	case DialogError:
+		if m.errorDialog.Update(msg) {
+			if m.returnToDialogAfterError != DialogNone {
+				m.activeDialog = m.returnToDialogAfterError
+				m.returnToDialogAfterError = DialogNone
+			} else {
+				m.activeDialog = DialogNone
+			}
+		}
+		return m, nil
 
 	case DialogKeyGen:
 		done, opts, cmd := m.keyGenDialog.Update(msg)
@@ -608,6 +634,8 @@ func (m Model) View() string {
 			dlgContent = m.pickIdentityDialog.View()
 		case DialogAssignKey:
 			dlgContent = m.assignKeyDialog.View()
+		case DialogError:
+			dlgContent = m.errorDialog.View()
 		}
 		if m.width > 0 && m.height > 0 {
 			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, dlgContent)

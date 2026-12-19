@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -32,6 +33,28 @@ type HostFormDialog struct {
 	focusedField int
 	width        int
 	height       int
+
+	// validationErr is set when the last submitted form failed validation.
+	// The hostlist model consumes it to open an ErrorDialog and then clears it.
+	validationErr error
+}
+
+// ValidateHostAlias checks that an alias is usable as a single ssh_config
+// Host pattern. Aliases may not contain whitespace: ssh_config splits the
+// Host line on spaces, so "server loadbalancer" is parsed as two separate
+// patterns (i.e. two host entries), not one alias with a space in it.
+func ValidateHostAlias(alias string) error {
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" {
+		return fmt.Errorf("Host alias cannot be empty")
+	}
+	if i := strings.IndexFunc(trimmed, unicode.IsSpace); i != -1 {
+		return fmt.Errorf(
+			"Host alias cannot contain spaces (%q)",
+			trimmed,
+		)
+	}
+	return nil
 }
 
 // NewHostFormDialog creates and initializes a HostFormDialog.
@@ -230,6 +253,13 @@ func (d *HostFormDialog) Update(msg tea.Msg) (bool, *sshconfig.HostEntry, tea.Cm
 		case "enter":
 			alias := strings.TrimSpace(d.AliasInput.Value())
 			if alias == "" {
+				return false, nil, nil
+			}
+
+			// Reject aliases that would be split into multiple Host patterns
+			// by ssh_config (e.g. "server loadbalancer" counts as two hosts).
+			if err := ValidateHostAlias(alias); err != nil {
+				d.validationErr = err
 				return false, nil, nil
 			}
 

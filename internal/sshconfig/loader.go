@@ -391,6 +391,12 @@ func SaveHostEntry(configPath string, host HostEntry, originalAlias string) (*Ho
 	if alias == "" {
 		return nil, fmt.Errorf("host alias cannot be empty")
 	}
+	// ssh_config splits the Host line on whitespace, so an alias with spaces
+	// would be written as multiple Host patterns (i.e. several host entries)
+	// instead of a single alias.
+	if strings.ContainsAny(alias, " \t\n\r") {
+		return nil, fmt.Errorf("host alias cannot contain spaces: %q", alias)
+	}
 
 	resolvedPath := configPath
 	if resolvedPath == "" {
