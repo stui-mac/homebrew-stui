@@ -59,25 +59,25 @@ The UI is fully keyboard-driven — a help footer at the bottom of every screen 
 ```
 cmd/stui/            Entry point: flags, logging, signal handling, Bubble Tea bootstrap
 internal/
-  app/               Top-level application model and view routing
+  app/               Top-level application model, state machine, and view routing
   bundle/            Discovery/validation of OpenSSH binaries (bundled or system)
   ssh/
-    master/          ControlMaster session lifecycle and multiplexing
-    shell/           Shell command construction (full-screen handoff)
+    master/          ControlMaster session lifecycle, multiplexing, and liveness watcher
+    shell/           Shell command construction (full-screen handoff, tmux integration)
     socket/          Control-socket path management (macOS length limits, liveness)
-  sshconfig/         ~/.ssh/config parsing, validation, and linting
+  sshconfig/         ~/.ssh/config parsing, validation, alias saving, and linting
   sshkey/            Key generation, listing, and inspection
   auth/
     memzero/         Secure zeroing of sensitive buffers
-    pty/             PTY allocation and ANSI output handling
+    pty/             PTY allocation, output scanning, and ANSI handling
   sftp/
     client/          SFTP client wrapper
     transfer/        Concurrent upload/download transfer manager
   ui/
-    hostlist/        Host & key list views and dialogs
+    hostlist/        Host & key list views and dialogs (host form, key gen/import, delete)
     sessionhub/      Connection status dashboard (shell / sftp / disconnect)
-    shellrunner/     Embedded terminal + process handoff
-    sftpview/        SFTP browser UI
+    shellrunner/     Embedded terminal + process handoff, OSC 52 clipboard, tmux mode
+    sftpview/        SFTP browser UI with transfer queue dialog
     connecting/      Connection status screen
     helpfooter/      Context-sensitive keybinding footer
     theme/           Styling
