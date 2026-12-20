@@ -1,6 +1,7 @@
 package sftpview
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -267,19 +268,19 @@ func TestProgressAndRendering(t *testing.T) {
 		t.Errorf("view missing expected pane headers: %s", viewStr)
 	}
 
-	// Test View with Active Transfer Job
-	job := &transfer.TransferJob{
-		ID:               "job-1",
-		Type:             transfer.TransferUpload,
-		CurrentFile:      "bigfile.iso",
-		TotalBytes:       100 * 1024 * 1024,
-		TransferredBytes: 50 * 1024 * 1024,
-		SpeedBytesPerSec: 5 * 1024 * 1024,
-		ETA:              10 * time.Second,
-		State:            transfer.StateRunning,
+	// Test View with an active transfer job (seeded into the polled job list)
+	m.jobs = []transfer.JobSnapshot{
+		{
+			ID:               "job-1",
+			Type:             transfer.TransferUpload,
+			CurrentFile:      "bigfile.iso",
+			TotalBytes:       100 * 1024 * 1024,
+			TransferredBytes: 50 * 1024 * 1024,
+			SpeedBytesPerSec: 5 * 1024 * 1024,
+			ETA:              10 * time.Second,
+			State:            transfer.StateRunning,
+		},
 	}
-
-	m, _ = m.Update(TransferProgressMsg{Job: job})
 	viewWithProgress := m.View()
 	if !strings.Contains(viewWithProgress, "bigfile.iso") {
 		t.Errorf("view should render active transfer filename: %s", viewWithProgress)
@@ -400,19 +401,184 @@ func TestViewFillsExactHeight(t *testing.T) {
 	m.toastMsg = ""
 
 	// Transfer progress footer (2 lines).
-	m.activeJob = &transfer.TransferJob{
-		ID:               "job1",
-		Type:             transfer.TransferDownload,
-		CurrentFile:      "big.bin",
-		TotalBytes:       1000,
-		TransferredBytes: 500,
+	m.jobs = []transfer.JobSnapshot{
+		{
+			ID:               "job1",
+			Type:             transfer.TransferDownload,
+			CurrentFile:      "big.bin",
+			TotalBytes:       1000,
+			TransferredBytes: 500,
+			State:            transfer.StateRunning,
+		},
 	}
 	assertHeight("transfer")
-	m.activeJob = nil
+	m.jobs = nil
 
 	// Error toast footer.
 	m.toastMsg = "permission denied"
 	m.toastIsError = true
 	m.toastExpiry = time.Now().Add(time.Minute)
 	assertHeight("error toast")
+}
+
+func TestQueueDialogOpensAndRenders(t *testing.T) {
+	client, cleanup := setupTestSFTPServer(t)
+	defer cleanup()
+
+	m := New(client, "queuehost", "/var/tmp", "/home/user", 120, 35)
+
+	// "t" opens the queue dialog even with no jobs (empty state).
+	var cmd tea.Cmd
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	_ = cmd
+	if m.modal != ModalQueue {
+		t.Fatalf("expected ModalQueue after pressing t, got %v", m.modal)
+	}
+	view := m.View()
+	if !strings.Contains(view, "Transfer Queue") {
+		t.Errorf("queue dialog title missing from view")
+	}
+	if !strings.Contains(view, "No transfers yet") {
+		t.Errorf("empty-state hint missing from view")
+	}
+
+	// Seed jobs of various states and re-render.
+	m.jobs = []transfer.JobSnapshot{
+		{
+			ID: "j1", Type: transfer.TransferDownload, Source: "/remote/big.iso",
+			CurrentFile: "big.iso", TotalBytes: 900, TransferredBytes: 414,
+			SpeedBytesPerSec: 12 * 1024 * 1024, State: transfer.StateRunning,
+		},
+		{
+			ID: "j2", Type: transfer.TransferUpload, Source: "/local/deploy.sh",
+			TotalBytes: 2048, State: transfer.StateCompleted,
+		},
+		{
+			ID: "j3", Type: transfer.TransferDownload, Source: "/remote/data.tar",
+			TotalBytes: 8 << 30, TransferredBytes: 1 << 30,
+			PartialPath: "/var/tmp/data.tar.stui-partial", ResumableBytes: 1 << 30,
+			CanRetry: true, State: transfer.StateCancelled,
+		},
+	}
+	view = m.View()
+	for _, want := range []string{"big.iso", "deploy.sh", "data.tar", "46%", "resumable"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("queue dialog missing %q", want)
+		}
+	}
+
+	// Cursor movement.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	if m.queueCursor != 1 {
+		t.Errorf("expected cursor at 1 after down, got %d", m.queueCursor)
+	}
+
+	// Esc closes the dialog.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEscape})
+	if m.modal != ModalNone {
+		t.Errorf("expected dialog closed after esc, got %v", m.modal)
+	}
+}
+
+func TestQueueDialogRetryAndCancel(t *testing.T) {
+	client, cleanup := setupTestSFTPServer(t)
+	defer cleanup()
+
+	m := New(client, "queuehost", "/var/tmp", "/home/user", 120, 35)
+	defer m.TerminateTransfers()
+
+	// Create a real cancelled job through the manager: a pre-cancelled
+	// context makes the upload fail with context.Canceled.
+	localDir := t.TempDir()
+	localFile := filepath.Join(localDir, "up.bin")
+	if err := os.WriteFile(localFile, []byte("retry-payload"), 0644); err != nil {
+		t.Fatalf("write local file: %v", err)
+	}
+	remoteDest := filepath.Join(t.TempDir(), "up.bin")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled, err := m.transferMgr.UploadFile(ctx, localFile, remoteDest, nil)
+	if err == nil || cancelled.State != transfer.StateCancelled {
+		t.Fatalf("expected a cancelled job, got state=%v err=%v", cancelled.State, err)
+	}
+
+	// Reflect manager state into the model and open the queue dialog.
+	m.jobs = m.transferMgr.ListJobs()
+	m.modal = ModalQueue
+	m.queueCursor = 0
+
+	// r on a cancelled job enqueues a retry and restarts progress polling.
+	var cmd tea.Cmd
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if cmd == nil {
+		t.Fatalf("expected a tick command after retry, toast=%q", m.toastMsg)
+	}
+	if m.toastIsError {
+		t.Errorf("retry should not error: %q", m.toastMsg)
+	}
+
+	// x on a non-active job is a no-op that keeps the dialog open. The retry
+	// evicted the old cancelled row, so wait for the new job to settle.
+	for i := 0; i < 300; i++ {
+		settled := false
+		for _, j := range m.transferMgr.ListJobs() {
+			if j.ID != cancelled.ID && isTerminalState(j.State) {
+				settled = true
+			}
+		}
+		if settled {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.jobs = m.transferMgr.ListJobs()
+	m.queueCursor = 0
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if m.modal != ModalQueue {
+		t.Errorf("dialog should stay open after no-op cancel")
+	}
+}
+
+func TestQueueDialogClearFinished(t *testing.T) {
+	client, cleanup := setupTestSFTPServer(t)
+	defer cleanup()
+
+	m := New(client, "queuehost", "/var/tmp", "/home/user", 120, 35)
+	defer m.TerminateTransfers()
+
+	// Seed a finished job via the manager, reflect it into the model.
+	localDir := t.TempDir()
+	f := filepath.Join(localDir, "clear.bin")
+	if err := os.WriteFile(f, []byte("payload"), 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := m.transferMgr.Enqueue(transfer.TransferUpload, f, filepath.Join(t.TempDir(), "clear.bin")); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		jobs := m.transferMgr.ListJobs()
+		if len(jobs) == 1 && jobs[0].State == transfer.StateCompleted {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	m.jobs = m.transferMgr.ListJobs()
+	m.modal = ModalQueue
+	m.queueCursor = 0
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	if len(m.jobs) != 0 {
+		t.Errorf("expected queue emptied by 'c', got %d rows", len(m.jobs))
+	}
+	if !strings.Contains(m.toastMsg, "Cleared 1") {
+		t.Errorf("expected clear toast, got %q", m.toastMsg)
+	}
+
+	// Second press with nothing finished is a harmless no-op message.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	if !strings.Contains(m.toastMsg, "No finished") {
+		t.Errorf("expected no-op toast, got %q", m.toastMsg)
+	}
 }

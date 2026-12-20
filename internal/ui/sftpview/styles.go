@@ -86,4 +86,41 @@ var (
 			Bold(true).
 			Foreground(lipgloss.Color("#FFD700")).
 			MarginBottom(1)
+
+	// Transfer queue dialog styles
+	queueBoxStyle = lipgloss.NewStyle().
+			Border(lipgloss.DoubleBorder()).
+			BorderForeground(lipgloss.Color("#7D56F4")).
+			Background(lipgloss.Color("#1C1C1C")).
+			Padding(0, 1)
+
+	queueEmptyStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#888888")).
+			Italic(true)
+
+	queueCursorRowStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Background(lipgloss.Color("#3B3B54"))
+
+	queueRunningStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#00FFAF")).
+				Bold(true)
+
+	queuePendingStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FFE700"))
+
+	queueDoneStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#00FFAF"))
+
+	queueFailedStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FF5F5F")).
+				Bold(true)
+
+	queueCancelledStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FFA34D"))
+
+	queueResumableStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#5FD7FF")).
+				Bold(true)
 )

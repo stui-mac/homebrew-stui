@@ -502,6 +502,8 @@ func (m *AppModel) handleDisconnectMsg(msg sessionhub.DisconnectMsg) []tea.Cmd {
 		if sess.SFTPClient != nil {
 			_ = sess.SFTPClient.Close()
 			sess.SFTPClient = nil
+			// Stop any in-flight transfer jobs before the session goes away.
+			sess.SFTPView.TerminateTransfers()
 		}
 	}
 	_ = m.MasterManager.Stop(msg.Host)
@@ -954,6 +956,8 @@ func (m *AppModel) handleCloseSFTPMsg(msg sftpview.CloseSFTPMsg) []tea.Cmd {
 		if sess.SFTPClient != nil {
 			_ = sess.SFTPClient.Close()
 			sess.SFTPClient = nil
+			// Stop any in-flight transfer jobs before the session goes away.
+			sess.SFTPView.TerminateTransfers()
 		}
 		sess.HasSFTP = false
 		sess.LastScreen = ScreenSessionHub

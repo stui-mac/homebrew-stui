@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"stui/internal/sftp/transfer"
 )
 
 // View renders the dual-pane SFTP interface and any active modal dialogs.
@@ -171,9 +173,9 @@ func (m Model) renderFooter() string {
 		return toastSuccessStyle.Width(m.width - 2).MaxWidth(m.width - 2).Render(" " + m.toastMsg)
 	}
 
-	// Active Transfer Progress overlay
-	if m.activeJob != nil {
-		job := m.activeJob.Snapshot()
+	// Active transfer progress overlay (first running job; the full queue
+	// is available via the "t" dialog).
+	if job, ok := m.runningJob(); ok {
 		speedStr := formatSpeed(job.SpeedBytesPerSec)
 		etaStr := formatDuration(job.ETA)
 		bytesStr := fmt.Sprintf("%s / %s", formatBytes(job.TransferredBytes), formatBytes(job.TotalBytes))
@@ -185,12 +187,16 @@ func (m Model) renderFooter() string {
 		percentInt := int(percent * 100)
 
 		dirLabel := "Upload: "
-		if job.Type == "DOWNLOAD" {
+		if job.Type == transfer.TransferDownload {
 			dirLabel = "Download: "
 		}
+		name := job.CurrentFile
+		if name == "" {
+			name = transferBaseName(job)
+		}
 
-		status := fmt.Sprintf(" %s%s | %d%% | %s | %s | ETA: %s",
-			dirLabel, job.CurrentFile, percentInt, bytesStr, speedStr, etaStr)
+		status := fmt.Sprintf(" %s%s | %d%% | %s | %s | ETA: %s  (t: queue)",
+			dirLabel, name, percentInt, bytesStr, speedStr, etaStr)
 
 		bar := m.progress.ViewAs(percent)
 		return lipgloss.JoinVertical(lipgloss.Left,
@@ -246,6 +252,9 @@ func (m Model) renderModalOverlay(background string) string {
 		input := m.textInput.View()
 		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\nuser, user:group, :group (ids or names)  •  [Enter] Apply  [Esc] Cancel")
 		modalContent = modalBoxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, title, input, hint))
+
+	case ModalQueue:
+		return m.renderQueueOverlay()
 	}
 
 	// Place modal over center of terminal screen

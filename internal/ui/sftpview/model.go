@@ -1,7 +1,7 @@
 package sftpview
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,8 +41,12 @@ type Model struct {
 	targetOp  string // stores target path for rename/delete/chmod/newdir
 	targetVal string // stores extra value (e.g. current name/perms)
 
-	progress  progress.Model
-	activeJob *transfer.TransferJob
+	progress progress.Model
+	// jobs holds the latest snapshots of all transfer jobs owned by
+	// transferMgr. It is refreshed by TransferTickMsg while any job is
+	// pending or running; the manager runs transfers on its own goroutines.
+	jobs        []transfer.JobSnapshot
+	queueCursor int
 
 	toastMsg     string
 	toastIsError bool
@@ -190,25 +194,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		}
 
-	case TransferProgressMsg:
-		m.activeJob = msg.Job
-		if m.activeJob != nil && m.activeJob.TotalBytes > 0 {
-			percent := float64(m.activeJob.TransferredBytes) / float64(m.activeJob.TotalBytes)
-			cmds = append(cmds, m.progress.SetPercent(percent))
+	case TransferTickMsg:
+		refresh := m.refreshJobs()
+		if refresh != nil {
+			cmds = append(cmds, refresh)
 		}
-
-	case TransferDoneMsg:
-		m.activeJob = nil
-		if msg.Err != nil {
-			m.setToast(fmt.Sprintf("Transfer failed: %v", msg.Err), true)
-		} else {
-			m.setToast("Transfer completed successfully", false)
+		if m.hasActiveJobs() {
+			cmds = append(cmds, m.transferTickCmd())
 		}
-		// Refresh both panes
-		cmds = append(cmds,
-			m.loadDirCmd(PaneLocal, m.localPane.CurrentPath),
-			m.loadDirCmd(PaneRemote, m.remotePane.CurrentPath),
-		)
 
 	case FileOpDoneMsg:
 		if msg.Err != nil {
@@ -393,21 +386,27 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.loadDirCmd(PaneRemote, m.remotePane.CurrentPath),
 		)
 
+	case "t":
+		// Open the transfer queue dialog
+		m.modal = ModalQueue
+		m.queueCursor = 0
+		return m, nil
+
 	case "esc", "b", "B":
-		if m.activeJob != nil {
-			m.activeJob.Cancel()
+		if id, ok := m.firstActiveJobID(); ok {
+			m.transferMgr.CancelJob(id)
 			m.setToast("Cancelling transfer...", false)
-			return m, nil
+			return m, m.transferTickCmd()
 		}
 		return m, func() tea.Msg {
 			return SwitchToSSHPaneMsg{Host: m.host}
 		}
 
 	case "q":
-		if m.activeJob != nil {
-			m.activeJob.Cancel()
+		if id, ok := m.firstActiveJobID(); ok {
+			m.transferMgr.CancelJob(id)
 			m.setToast("Cancelling transfer...", false)
-			return m, nil
+			return m, m.transferTickCmd()
 		}
 		return m, func() tea.Msg {
 			return CloseSFTPMsg{Host: m.host}
@@ -418,6 +417,10 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) handleModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	if m.modal == ModalQueue {
+		return m.handleQueueKey(msg)
+	}
+
 	switch msg.String() {
 	case "esc":
 		m.modal = ModalNone
@@ -507,6 +510,197 @@ func (m *Model) setToast(msg string, isError bool) {
 	m.toastMsg = msg
 	m.toastIsError = isError
 	m.toastExpiry = time.Now().Add(4 * time.Second)
+}
+
+// ---------------------------------------------------------------------------
+// Transfer queue support
+// ---------------------------------------------------------------------------
+
+// transferTickCmd schedules one poll of the transfer manager's job states.
+func (m Model) transferTickCmd() tea.Cmd {
+	return func() tea.Msg { return TransferTickMsg{} }
+}
+
+// refreshJobs pulls fresh job snapshots from the transfer manager, toasts
+// jobs that reached a terminal state since the previous poll, and returns a
+// command refreshing the file panes when something completed.
+func (m *Model) refreshJobs() tea.Cmd {
+	if m.transferMgr == nil {
+		return nil
+	}
+
+	newJobs := m.transferMgr.ListJobs()
+	prev := make(map[string]transfer.TransferState, len(m.jobs))
+	for _, j := range m.jobs {
+		prev[j.ID] = j.State
+	}
+	m.jobs = newJobs
+	if m.queueCursor >= len(m.jobs) {
+		m.queueCursor = len(m.jobs) - 1
+	}
+	if m.queueCursor < 0 {
+		m.queueCursor = 0
+	}
+
+	var finished []transfer.JobSnapshot
+	for _, j := range newJobs {
+		if oldState, wasTracked := prev[j.ID]; wasTracked && oldState != j.State && isTerminalState(j.State) {
+			finished = append(finished, j)
+		}
+	}
+	if len(finished) == 0 {
+		return nil
+	}
+
+	// ListJobs orders running first and newest-first within groups, so the
+	// first finished job is the most recently settled one.
+	last := finished[0]
+	switch last.State {
+	case transfer.StateCompleted:
+		if len(finished) == 1 {
+			m.setToast(fmt.Sprintf("%s transfer completed", transferBaseName(last)), false)
+		} else {
+			m.setToast(fmt.Sprintf("%d transfers completed", len(finished)), false)
+		}
+	case transfer.StateFailed:
+		m.setToast(fmt.Sprintf("Transfer failed: %v", last.Err), true)
+	case transfer.StateCancelled:
+		m.setToast(fmt.Sprintf("%s transfer cancelled", transferBaseName(last)), false)
+	}
+
+	return tea.Batch(
+		m.loadDirCmd(PaneLocal, m.localPane.CurrentPath),
+		m.loadDirCmd(PaneRemote, m.remotePane.CurrentPath),
+	)
+}
+
+func isTerminalState(s transfer.TransferState) bool {
+	return s == transfer.StateCompleted || s == transfer.StateFailed || s == transfer.StateCancelled
+}
+
+func transferBaseName(j transfer.JobSnapshot) string {
+	return path.Base(filepath.ToSlash(j.Source))
+}
+
+func (m Model) hasActiveJobs() bool {
+	for _, j := range m.jobs {
+		if j.State == transfer.StatePending || j.State == transfer.StateRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// firstActiveJobID returns the first running (or pending) job's id.
+func (m Model) firstActiveJobID() (string, bool) {
+	var fallback string
+	for _, j := range m.jobs {
+		if j.State == transfer.StateRunning {
+			return j.ID, true
+		}
+		if j.State == transfer.StatePending && fallback == "" {
+			fallback = j.ID
+		}
+	}
+	if fallback != "" {
+		return fallback, true
+	}
+	return "", false
+}
+
+// runningJob returns the first running job snapshot for the footer bar.
+func (m Model) runningJob() (transfer.JobSnapshot, bool) {
+	for _, j := range m.jobs {
+		if j.State == transfer.StateRunning {
+			return j, true
+		}
+	}
+	return transfer.JobSnapshot{}, false
+}
+
+// jobAtCursor returns the job snapshot highlighted in the queue dialog.
+func (m Model) jobAtCursor() (transfer.JobSnapshot, bool) {
+	if m.queueCursor < 0 || m.queueCursor >= len(m.jobs) {
+		return transfer.JobSnapshot{}, false
+	}
+	return m.jobs[m.queueCursor], true
+}
+
+// handleQueueKey routes keys while the transfer queue dialog is open.
+func (m Model) handleQueueKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "q", "t", "T":
+		m.modal = ModalNone
+		return m, nil
+
+	case "up", "k":
+		if m.queueCursor > 0 {
+			m.queueCursor--
+		}
+		return m, nil
+
+	case "down", "j":
+		if m.queueCursor < len(m.jobs)-1 {
+			m.queueCursor++
+		}
+		return m, nil
+
+	case "x":
+		if j, ok := m.jobAtCursor(); ok && (j.State == transfer.StateRunning || j.State == transfer.StatePending) {
+			m.transferMgr.CancelJob(j.ID)
+			m.setToast("Cancelling transfer...", false)
+			return m, m.transferTickCmd()
+		}
+		return m, nil
+
+	case "r":
+		if j, ok := m.jobAtCursor(); ok && (j.State == transfer.StateCancelled || j.State == transfer.StateFailed) {
+			if _, err := m.transferMgr.Retry(j.ID); err != nil {
+				m.setToast(fmt.Sprintf("Retry failed: %v", err), true)
+			} else {
+				m.setToast("Retrying transfer...", false)
+				return m, m.transferTickCmd()
+			}
+		}
+		return m, nil
+
+	case "d":
+		if j, ok := m.jobAtCursor(); ok {
+			if err := m.transferMgr.Discard(j.ID); err != nil {
+				m.setToast(fmt.Sprintf("Discard failed: %v", err), true)
+			} else {
+				m.refreshJobs()
+			}
+			return m, m.transferTickCmd()
+		}
+		return m, nil
+
+	case "c":
+		// Sweep all finished jobs (and their preserved partial data) at once.
+		if n := m.transferMgr.ClearFinished(); n > 0 {
+			m.setToast(fmt.Sprintf("Cleared %d finished transfer%s", n, pluralS(n)), false)
+			m.refreshJobs()
+		} else {
+			m.setToast("No finished transfers to clear", false)
+		}
+		return m, m.transferTickCmd()
+	}
+	return m, nil
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// TerminateTransfers cancels any in-flight transfers and stops the manager.
+// It is called when the SFTP session is torn down.
+func (m *Model) TerminateTransfers() {
+	if m.transferMgr != nil {
+		m.transferMgr.Close()
+	}
 }
 
 func (m Model) visibleRows() int {
@@ -984,10 +1178,12 @@ func (m Model) deleteSelectedCmd(p PaneType) tea.Cmd {
 	}
 }
 
+// startTransfer enqueues the selected items as individual queue jobs and
+// returns a command that kicks off progress polling.
 func (m Model) startTransfer(t transfer.TransferType) tea.Cmd {
 	if m.client == nil {
 		return func() tea.Msg {
-			return TransferDoneMsg{Err: sftpclient.ErrConnectionLost}
+			return ShowToastMsg{Message: "SFTP connection lost", IsError: true}
 		}
 	}
 
@@ -1002,29 +1198,34 @@ func (m Model) startTransfer(t transfer.TransferType) tea.Cmd {
 	if len(selected) == 0 {
 		return nil
 	}
-
+	items := append([]FileItem(nil), selected...)
 	destDir := dstPane.CurrentPath
+	mgr := m.transferMgr
 
-	// Start asynchronous transfer loop
 	return func() tea.Msg {
-		ctx := context.Background()
-		var lastJob *transfer.TransferJob
-
-		for _, item := range selected {
-			var err error
+		var lastErr error
+		enqueued := 0
+		for _, item := range items {
+			var target string
 			if t == transfer.TransferUpload {
-				targetRemote := path.Join(destDir, filepath.Base(item.Path))
-				lastJob, err = m.transferMgr.Upload(ctx, item.Path, targetRemote, nil)
+				target = path.Join(destDir, filepath.Base(item.Path))
 			} else {
-				targetLocal := filepath.Join(destDir, path.Base(item.Path))
-				lastJob, err = m.transferMgr.Download(ctx, item.Path, targetLocal, nil)
+				target = filepath.Join(destDir, path.Base(item.Path))
 			}
-			if err != nil {
-				return TransferDoneMsg{Job: lastJob, Err: err}
+			if _, err := mgr.Enqueue(t, item.Path, target); err != nil {
+				if errors.Is(err, transfer.ErrDuplicateJob) {
+					lastErr = fmt.Errorf("%s already in the queue", item.Name)
+				} else {
+					lastErr = fmt.Errorf("%s: %w", item.Name, err)
+				}
+				continue
 			}
+			enqueued++
 		}
-
-		return TransferDoneMsg{Job: lastJob, Err: nil}
+		if enqueued == 0 && lastErr != nil {
+			return ShowToastMsg{Message: fmt.Sprintf("Transfer could not start: %v", lastErr), IsError: true}
+		}
+		return TransferTickMsg{}
 	}
 }
 

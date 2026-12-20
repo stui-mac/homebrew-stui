@@ -33,6 +33,7 @@ const (
 	ModalChmod
 	ModalChown
 	ModalError
+	ModalQueue
 )
 
 // FileItem represents an entry in the file browser pane.

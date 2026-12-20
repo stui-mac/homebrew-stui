@@ -18,6 +18,12 @@ type DirLoadedMsg struct {
 	Err   error
 }
 
+// TransferTickMsg re-polls the transfer manager for job state updates. It
+// re-arms itself while any job is pending or running; the manager runs
+// transfers on its own goroutines, so the UI pulls snapshots instead of
+// receiving pushes.
+type TransferTickMsg struct{}
+
 // TransferProgressMsg delivers real-time progress updates for an active file transfer.
 type TransferProgressMsg struct {
 	Job *transfer.TransferJob
