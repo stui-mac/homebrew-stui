@@ -7,13 +7,23 @@ class Stui < Formula
   head "https://github.com/noel/stui.git", branch: "main"
 
   depends_on "go" => :build if build.head?
-  depends_on :macos
   depends_on "openssh"
 
   on_macos do
     on_arm do
       url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.4.0/stui-v0.4.0-darwin-arm64.tar.gz"
       sha256 "330c7063431fcff25f64eb5c1c17c582d28e2eeec649b7eb43ccac3e9cbb580d"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.4.0/stui-v0.4.0-linux-amd64.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+    end
+    on_arm do
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.4.0/stui-v0.4.0-linux-arm64.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
@@ -32,6 +42,7 @@ class Stui < Formula
   end
 
   def caveats
+    return "" if OS.linux?
     <<~EOS
       stui uses the OpenSSH client from the "openssh" dependency
       (#{formula_opt_bin("openssh")}/ssh).

@@ -53,16 +53,19 @@ jobs:
           echo "Release: tag=${TAG}, version=${VER}, draft=${DRAFT}, prerelease=${PRERELEASE}"
 
   build-release:
-    name: Build Release on macOS (arm64)
+    name: Build Release (${{ matrix.goos }}-${{ matrix.goarch }})
     needs: prepare
     runs-on: [self-hosted, macOS, ARM64]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: arm64
+          - goos: darwin
             goarch: arm64
-            brewarch: arm64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,6 +76,9 @@ jobs:
           go-version: '1.22'
 
       - name: Build and package release
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
           chmod +x scripts/package-release.sh
           ./scripts/package-release.sh "${{ needs.prepare.outputs.version }}" "-"
@@ -80,10 +86,10 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stui-${{ needs.prepare.outputs.tag }}-darwin-${{ matrix.brewarch }}
+          name: stui-${{ needs.prepare.outputs.tag }}-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
-            dist/stui-v${{ needs.prepare.outputs.version }}-darwin-${{ matrix.brewarch }}.tar.gz
-            dist/stui-v${{ needs.prepare.outputs.version }}-darwin-${{ matrix.brewarch }}.tar.gz.sha256
+            dist/stui-v${{ needs.prepare.outputs.version }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
+            dist/stui-v${{ needs.prepare.outputs.version }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sha256
 
   publish-github-release:
     name: Create GitHub Release
@@ -92,7 +98,9 @@ jobs:
     permissions:
       contents: write
     outputs:
-      arm64_sha: ${{ steps.checksums.outputs.arm64_sha }}
+      darwin_arm64_sha: ${{ steps.checksums.outputs.darwin_arm64_sha }}
+      linux_amd64_sha: ${{ steps.checksums.outputs.linux_amd64_sha }}
+      linux_arm64_sha: ${{ steps.checksums.outputs.linux_arm64_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -105,30 +113,48 @@ jobs:
       - name: Collect release files & compute Homebrew checksums
         id: checksums
         run: |
+          set -eu
           mkdir -p release-dist
           find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" \) -exec cp {} release-dist/ \;
           ls -la release-dist/
 
-          ARM64_FILE=$(find release-dist -name "*darwin-arm64.tar.gz" | head -1)
-          ARM64_SHA=$(shasum -a 256 "$ARM64_FILE" | awk '{print $1}')
+          sha_of() {
+            local pattern="$1"
+            local file
+            file=$(find release-dist -name "$pattern" | head -1)
+            [ -n "$file" ] || { echo "Missing artifact: $pattern" >&2; exit 1; }
+            shasum -a 256 "$file" | awk '{print $1}'
+          }
 
-          echo "arm64_sha=${ARM64_SHA}" >> $GITHUB_OUTPUT
+          DARWIN_SHA=$(sha_of "*darwin-arm64.tar.gz")
+          LINUX_AMD64_SHA=$(sha_of "*linux-amd64.tar.gz")
+          LINUX_ARM64_SHA=$(sha_of "*linux-arm64.tar.gz")
+
+          echo "darwin_arm64_sha=${DARWIN_SHA}" >> $GITHUB_OUTPUT
+          echo "linux_amd64_sha=${LINUX_AMD64_SHA}" >> $GITHUB_OUTPUT
+          echo "linux_arm64_sha=${LINUX_ARM64_SHA}" >> $GITHUB_OUTPUT
 
       - name: Generate Homebrew Formula Snippet
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           VER="${{ needs.prepare.outputs.version }}"
-          ARM64_SHA="${{ steps.checksums.outputs.arm64_sha }}"
+
+          emit() {
+            local goos="$1" brewos="$2" brewarch="$3" arch="$4" sha="$5"
+            echo "    on_${brewos} do" >> $GITHUB_STEP_SUMMARY
+            echo "      on_${brewarch} do" >> $GITHUB_STEP_SUMMARY
+            echo "        url \"https://github.com/${{ github.repository }}/releases/download/${TAG}/stui-${TAG}-${goos}-${arch}.tar.gz\"" >> $GITHUB_STEP_SUMMARY
+            echo "        sha256 \"${sha}\"" >> $GITHUB_STEP_SUMMARY
+            echo "      end" >> $GITHUB_STEP_SUMMARY
+            echo "    end" >> $GITHUB_STEP_SUMMARY
+          }
 
           echo "### Homebrew Formula Configuration for \`${TAG}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo '```ruby' >> $GITHUB_STEP_SUMMARY
-          echo "  on_macos do" >> $GITHUB_STEP_SUMMARY
-          echo "    on_arm do" >> $GITHUB_STEP_SUMMARY
-          echo "      url \"https://github.com/${{ github.repository }}/releases/download/${TAG}/stui-${TAG}-darwin-arm64.tar.gz\"" >> $GITHUB_STEP_SUMMARY
-          echo "      sha256 \"${ARM64_SHA}\"" >> $GITHUB_STEP_SUMMARY
-          echo "    end" >> $GITHUB_STEP_SUMMARY
-          echo "  end" >> $GITHUB_STEP_SUMMARY
+          emit "darwin" "macos" "arm" "arm64" "${{ steps.checksums.outputs.darwin_arm64_sha }}"
+          emit "linux" "linux" "intel" "amd64" "${{ steps.checksums.outputs.linux_amd64_sha }}"
+          emit "linux" "linux" "arm" "arm64" "${{ steps.checksums.outputs.linux_arm64_sha }}"
           echo '```' >> $GITHUB_STEP_SUMMARY
 
       - name: Create GitHub Release
@@ -157,19 +183,33 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          ARM64_SHA: ${{ needs.publish-github-release.outputs.arm64_sha }}
+          REPO: ${{ github.repository }}
+          DARWIN_SHA: ${{ needs.publish-github-release.outputs.darwin_arm64_sha }}
+          LINUX_AMD64_SHA: ${{ needs.publish-github-release.outputs.linux_amd64_sha }}
+          LINUX_ARM64_SHA: ${{ needs.publish-github-release.outputs.linux_arm64_sha }}
         run: |
           set -eu
           FORMULA="Formula/stui.rb"
 
           # Portable in-place edits (BSD sed on macOS doesn't support GNU sed -i "expr")
           perl -pi -e "s|^  version \".*\"|  version \"${VERSION}\"|" "$FORMULA"
-          perl -pi -e "s|/releases/download/[^/]*/|/releases/download/${TAG}/|g" "$FORMULA"
-          perl -pi -e "s|stui-v[^-]*-darwin-arm64\.tar\.gz|stui-v${VERSION}-darwin-arm64.tar.gz|g" "$FORMULA"
-          awk -v sha="${ARM64_SHA}" '
-            /darwin-arm64/ { print; getline; sub(/sha256 \".*\"/, "sha256 \"" sha "\""); print; next }
-            { print }
-          ' "$FORMULA" > "$FORMULA.tmp" && mv "$FORMULA.tmp" "$FORMULA"
+
+          # Rewrite the url + following sha256 line for one target.
+          # $1: tarball suffix to match (e.g. darwin-arm64.tar.gz)
+          # $2: new sha256
+          patch_target() {
+            local suffix="$1" sha="$2"
+            local url="https://github.com/${REPO}/releases/download/${TAG}/stui-v${VERSION}-${suffix}"
+            perl -pi -e "s|url \"[^\"]*\\Q${suffix}\\E\"|url \"${url}\"|" "$FORMULA"
+            awk -v suffix="$suffix" -v sha="$sha" '
+              index($0, suffix) { print; getline; sub(/sha256 "[0-9a-fA-F]*"/, "sha256 \"" sha "\""); print; next }
+              { print }
+            ' "$FORMULA" > "$FORMULA.tmp" && mv "$FORMULA.tmp" "$FORMULA"
+          }
+
+          patch_target "darwin-arm64.tar.gz" "$DARWIN_SHA"
+          patch_target "linux-amd64.tar.gz" "$LINUX_AMD64_SHA"
+          patch_target "linux-arm64.tar.gz" "$LINUX_ARM64_SHA"
 
           cat "$FORMULA"
 
