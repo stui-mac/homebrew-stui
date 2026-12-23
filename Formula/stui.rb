@@ -12,18 +12,18 @@ class Stui < Formula
   on_macos do
     on_arm do
       url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.0/stui-v0.5.0-darwin-arm64.tar.gz"
-      sha256 "eb8a3d2c766885746113ba0cc3e9130525c5d5ad97aadd0cf31574e2e23bd23b"
+      sha256 "28ca80d33e3dd3810357f176ac76a7a28403591bc4265211b4a1f61c1b2a4a4a"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.0/stui-v0.5.0-linux-amd64.tar.gz"
-      sha256 "8641cb42b26a7d781fb25ac19a8580e599c4ee6412cfa068cc9f0a08617677c5"
+      sha256 "b8f24aedc09d69a287f2e9d60b45c0c4ba96d49179354570b518412332657eca"
     end
     on_arm do
       url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.0/stui-v0.5.0-linux-arm64.tar.gz"
-      sha256 "bba792e40f6e320c18f5e67c63e2b73c7442eaf6b3fe85ea71e3e40cf2efe1ad"
+      sha256 "025c7ed421849d47d67ebf8a03848a53b55e56822b65bf2ab9d39714e8895461"
     end
   end
 
