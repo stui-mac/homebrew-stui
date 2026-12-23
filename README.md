@@ -17,8 +17,8 @@ stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://f
 
 ## Requirements
 
-- macOS (arm64 only)
-- OpenSSH client (`brew install openssh`, or the system `/usr/bin/ssh`)
+- macOS (arm64) or Linux (RPM packages for `x86_64` / `aarch64`)
+- OpenSSH client (`brew install openssh` on macOS; the RPM pulls in `openssh-clients` on Linux)
 - Go 1.27+ (for building from source)
 
 ## Installation
@@ -30,11 +30,70 @@ brew tap mac-stui/stui
 brew install stui
 ```
 
+### Linux via RPM (Fedora, RHEL, AlmaLinux, Rocky, openSUSE, ...)
+
+**Option 1 — dnf repository (recommended, gets updates automatically):**
+
+```sh
+sudo curl -o /etc/yum.repos.d/stui.repo \
+  https://stui-mac.github.io/homebrew-stui/stui.repo
+sudo dnf install stui          # later: sudo dnf upgrade stui
+```
+
+**Option 2 — download the RPM directly from the [Releases page](https://github.com/stui-mac/homebrew-stui/releases):**
+
+```sh
+# pick your arch: x86_64 (Intel/AMD) or aarch64 (ARM)
+ARCH=$(uname -m)
+VER=$(curl -s https://api.github.com/repos/stui-mac/homebrew-stui/releases/latest \
+        | grep '"tag_name"' | cut -d'"' -f4)   # e.g. v0.4.2
+
+curl -LO "https://github.com/stui-mac/homebrew-stui/releases/download/${VER}/stui-${VER#v}-1.${ARCH}.rpm"
+sudo dnf install "./stui-${VER#v}-1.${ARCH}.rpm"
+```
+
+Every release also publishes `.sha256` checksums next to each RPM if you want to verify the download.
+
+The package declares `openssh-clients` as a dependency, so a system OpenSSH (with `ssh-sk-helper` for FIDO2/YubiKey support) comes along automatically.
+
+### Linux via APT (Debian, Ubuntu, ...)
+
+**Option 1 — apt repository (recommended, gets updates automatically):**
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://stui-mac.github.io/homebrew-stui/stui-archive-keyring.asc \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/stui.gpg
+echo "deb [signed-by=/etc/apt/keyrings/stui.gpg] https://stui-mac.github.io/homebrew-stui/ stable main" \
+  | sudo tee /etc/apt/sources.list.d/stui.list
+sudo apt update
+sudo apt install stui        # later: sudo apt upgrade stui
+```
+
+*(If the repository hasn't been signed yet, add `trusted=yes` to the
+`deb` line instead of `signed-by=...` and skip the keyring step.)*
+
+**Option 2 — download the `.deb` directly from the [Releases page](https://github.com/stui-mac/homebrew-stui/releases):**
+
+```sh
+# pick your arch: amd64 (Intel/AMD) or arm64 (ARM)
+ARCH=$(dpkg --print-architecture)
+VER=$(curl -s https://api.github.com/repos/stui-mac/homebrew-stui/releases/latest \
+        | grep '"tag_name"' | cut -d'"' -f4)   # e.g. v0.4.2
+
+curl -LO "https://github.com/stui-mac/homebrew-stui/releases/download/${VER}/stui_${VER#v}_${ARCH}.deb"
+sudo apt install "./stui_${VER#v}_${ARCH}.deb"
+```
+
+Every release also publishes `.sha256` checksums next to each package.
+
+The package declares `openssh-client` as a dependency, so a system OpenSSH (with `ssh-sk-helper` for FIDO2/YubiKey support) comes along automatically.
+
 ### From source
 
 ```sh
-git clone https://github.com/<your-username>/stui.git
-cd stui
+git clone https://github.com/stui-mac/homebrew-stui.git
+cd homebrew-stui
 go build -o stui ./cmd/stui
 ```
 
@@ -63,6 +122,7 @@ internal/
   app/               Top-level application model, state machine, and view routing
   bundle/            Discovery/validation of OpenSSH binaries (bundled or system)
   ssh/
+    forward/         Runtime port-forward lifecycle (establish/cancel local -L and remote -R rules)
     master/          ControlMaster session lifecycle, multiplexing, and liveness watcher
     shell/           Shell command construction (full-screen handoff, tmux integration)
     socket/          Control-socket path management (macOS length limits, liveness)
@@ -77,20 +137,51 @@ internal/
   ui/
     hostlist/        Host & key list views and dialogs (host form, key gen/import, delete)
     sessionhub/      Connection status dashboard (shell / sftp / disconnect)
+    forwardview/     Port Forwards tab (list, add, and cancel -L/-R rules at runtime)
     shellrunner/     Embedded terminal + process handoff, OSC 52 clipboard, tmux mode
     sftpview/        SFTP browser UI with transfer queue dialog
     connecting/      Connection status screen
     helpfooter/      Context-sensitive keybinding footer
     theme/           Styling
-scripts/             Release packaging
+scripts/             Release packaging (tarball + RPM + DEB)
+packaging/rpm/       RPM spec
 Formula/stui.rb      Homebrew formula
 ```
 
 ## Releasing
 
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the
+tarballs on GitHub Actions, packages RPMs (`x86_64` + `aarch64`) and DEBs
+(`amd64` + `arm64`), attaches everything (with SHA-256 checksums) to the
+GitHub Release, updates the Homebrew formula, and publishes the dnf/yum +
+APT repositories to GitHub Pages.
+
 ```sh
 ./scripts/package-release.sh    # builds tarball + sha256 into dist/
+./scripts/build-rpm.sh 1.2.3 dist/stui-v1.2.3-linux-amd64.tar.gz   # local RPM build
+./scripts/build-deb.sh 1.2.3 dist/stui-v1.2.3-linux-amd64.tar.gz   # local DEB build (Linux)
 ```
+
+One-time setup:
+
+1. **GitHub Pages**: in the repository settings, set **Pages → Source** to
+   **GitHub Actions** (the workflow deploys the package repositories to it
+   on every release).
+2. **APT repository signing** (optional but recommended): the workflow signs
+   the APT `Release` file with a GPG key from repository secrets. Without
+   it, the APT repo is published unsigned and users would need
+   `[trusted=yes]` in their sources entry.
+
+   ```sh
+   gpg --batch --passphrase '' --quick-gen-key "stui APT repository <weewoo@kabelsalat.ch>" \
+         default sign never
+   gpg --armor --export-secret-keys > /tmp/stui-apt-key.asc
+   gh secret set APT_SIGNING_PRIVATE_KEY < /tmp/stui-apt-key.asc
+   shred -u /tmp/stui-apt-key.asc
+   ```
+
+   The public key is published automatically as
+   `stui-archive-keyring.asc` on the Pages site.
 
 ## License
 

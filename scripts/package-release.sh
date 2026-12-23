@@ -4,7 +4,8 @@ set -eu
 # package-release.sh
 # Builds and packages the stui binary for Homebrew distribution.
 # OpenSSH is provided at runtime by the Homebrew "openssh" dependency,
-# so the release tarball only contains the stui binary.
+# so the release tarball only contains the stui binary (plus LICENSE,
+# which the RPM packaging consumes).
 #
 # Usage:
 #   ./scripts/package-release.sh [version] [signing_identity]
@@ -44,6 +45,13 @@ echo "==> Building stui v${VERSION} for ${GOOS}-${GOARCH}..."
 rm -rf "$STAGE_DIR" "$DIST_DIR/$TARBALL"
 mkdir -p "$STAGE_DIR/bin"
 
+# Bundle the license (used by the RPM/DEB packaging)
+PKG_FILES="bin"
+if [ -f "$ROOT/LICENSE" ]; then
+  cp "$ROOT/LICENSE" "$STAGE_DIR/LICENSE"
+  PKG_FILES="bin LICENSE"
+fi
+
 # 2. Build Go binary
 echo "==> Compiling stui Go binary..."
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
@@ -70,7 +78,8 @@ fi
 # 4. Create distribution tarball
 echo "==> Creating distribution archive: $DIST_DIR/$TARBALL"
 mkdir -p "$DIST_DIR"
-(cd "$STAGE_DIR" && tar -czf "$DIST_DIR/$TARBALL" bin)
+# shellcheck disable=SC2086  # PKG_FILES is intentionally word-split
+(cd "$STAGE_DIR" && tar -czf "$DIST_DIR/$TARBALL" $PKG_FILES)
 
 # 5. Compute SHA256 checksum
 SHA256=$(shasum -a 256 "$DIST_DIR/$TARBALL" | awk '{print $1}')

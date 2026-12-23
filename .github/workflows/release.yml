@@ -91,9 +91,123 @@ jobs:
             dist/stui-v${{ needs.prepare.outputs.version }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
             dist/stui-v${{ needs.prepare.outputs.version }}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sha256
 
+  build-rpm:
+    name: Build RPM (${{ matrix.rpmarch }})
+    needs: [prepare, build-release]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            rpmarch: x86_64
+            goarch: amd64
+          - runner: ubuntu-22.04-arm
+            rpmarch: aarch64
+            goarch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: stui-${{ needs.prepare.outputs.tag }}-linux-${{ matrix.goarch }}
+          path: rpmbuild/SOURCES
+
+      - name: Install RPM tools
+        run: |
+          set -eu
+          if ! command -v rpmbuild >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rpm rpm-build
+          fi
+
+      - name: Build RPM
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          RPMARCH: ${{ matrix.rpmarch }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -eu
+          TARBALL="stui-v${VER}-linux-${GOARCH}.tar.gz"
+          test -f "rpmbuild/SOURCES/${TARBALL}" || { echo "Missing tarball: ${TARBALL}" >&2; exit 1; }
+          rpmbuild \
+            --define "_topdir ${PWD}/rpmbuild" \
+            --define "_stui_version ${VER}" \
+            --define "_stui_tarball ${TARBALL}" \
+            --target "${RPMARCH}" \
+            -bb packaging/rpm/stui.spec
+          find rpmbuild/RPMS -name '*.rpm'
+
+      - name: Compute checksum and collect RPM
+        run: |
+          set -eu
+          mkdir -p rpm-dist
+          find rpmbuild/RPMS -name '*.rpm' -exec cp {} rpm-dist/ \;
+          (cd rpm-dist && for f in *.rpm; do sha256sum "$f" > "$f.sha256"; done)
+          ls -la rpm-dist/
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stui-rpm-${{ needs.prepare.outputs.tag }}-${{ matrix.rpmarch }}
+          path: |
+            rpm-dist/*.rpm
+            rpm-dist/*.rpm.sha256
+
+  build-deb:
+    name: Build DEB (${{ matrix.debarch }})
+    needs: [prepare, build-release]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            debarch: amd64
+            goarch: amd64
+          - runner: ubuntu-22.04-arm
+            debarch: arm64
+            goarch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: stui-${{ needs.prepare.outputs.tag }}-linux-${{ matrix.goarch }}
+          path: dist
+
+      - name: Build DEB
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -eu
+          chmod +x scripts/build-deb.sh
+          ./scripts/build-deb.sh "${VER}" "dist/stui-v${VER}-linux-${GOARCH}.tar.gz" "${{ matrix.debarch }}"
+          ls -la dist/*.deb
+
+      - name: Collect DEB artifact
+        run: |
+          set -eu
+          mkdir -p deb-dist
+          cp dist/*.deb dist/*.deb.sha256 deb-dist/
+          ls -la deb-dist/
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stui-deb-${{ needs.prepare.outputs.tag }}-${{ matrix.debarch }}
+          path: |
+            deb-dist/*.deb
+            deb-dist/*.deb.sha256
+
   publish-github-release:
     name: Create GitHub Release
-    needs: [prepare, build-release]
+    needs: [prepare, build-release, build-rpm, build-deb]
     runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: write
@@ -115,7 +229,7 @@ jobs:
         run: |
           set -eu
           mkdir -p release-dist
-          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" \) -exec cp {} release-dist/ \;
+          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sha256" -o -name "*.rpm" -o -name "*.deb" \) -exec cp {} release-dist/ \;
           ls -la release-dist/
 
           sha_of() {
@@ -224,3 +338,118 @@ jobs:
             git commit -m "stui ${{ needs.prepare.outputs.tag }}"
             git push
           fi
+  build-pages-site:
+    name: Assemble Pages Site (dnf + APT repositories)
+    needs: [prepare, build-rpm, build-deb]
+    runs-on: ubuntu-latest
+    env:
+      APT_SIGNING_PRIVATE_KEY: ${{ secrets.APT_SIGNING_PRIVATE_KEY }}
+      APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+    steps:
+      - name: Download RPM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stui-rpm-${{ needs.prepare.outputs.tag }}-*
+          merge-multiple: true
+          path: rpm-in
+
+      - name: Download DEB artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stui-deb-${{ needs.prepare.outputs.tag }}-*
+          merge-multiple: true
+          path: deb-in
+
+      - name: Install repository tools
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y createrepo-c dpkg-dev apt-utils gnupg
+
+      - name: Assemble dnf repository
+        run: |
+          set -eu
+          mkdir -p site/Packages
+          cp rpm-in/*.rpm site/Packages/
+          createrepo_c site
+          # Ready-to-use repo file for dnf/yum users
+          cat > site/stui.repo <<REPO
+          [stui]
+          name=stui
+          baseurl=https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          gpgcheck=0
+          enabled=1
+          REPO
+
+      - name: Assemble APT repository
+        run: |
+          set -eu
+          BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          mkdir -p site/dists/stable/main/binary-amd64 site/dists/stable/main/binary-arm64
+          for f in deb-in/*.deb; do
+            case "$f" in
+              *_amd64.deb) cp "$f" site/dists/stable/main/binary-amd64/ ;;
+              *_arm64.deb) cp "$f" site/dists/stable/main/binary-arm64/ ;;
+              *) echo "Unexpected deb name: $f" >&2; exit 1 ;;
+            esac
+          done
+          # Run from inside site/ so Packages Filename: and Release entries
+          # are relative to the repository root (no "site/" prefix).
+          cd site
+          for ARCH in amd64 arm64; do
+            DIR="dists/stable/main/binary-$ARCH"
+            dpkg-scanpackages --arch "$ARCH" "$DIR" /dev/null > "$DIR/Packages" 2>/dev/null
+            gzip -9kf "$DIR/Packages"
+          done
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin=stui \
+            -o APT::FTPArchive::Release::Label=stui \
+            -o APT::FTPArchive::Release::Suite=stable \
+            -o APT::FTPArchive::Release::Codename=stable \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            -o APT::FTPArchive::Release::Description="stui APT repository ($BASE_URL)" \
+            release dists/stable > /tmp/apt-release
+          mv /tmp/apt-release dists/stable/Release
+          cd ..
+
+      - name: Sign APT repository
+        run: |
+          set -eu
+          if [ -z "$APT_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::APT_SIGNING_PRIVATE_KEY secret not set - publishing UNSIGNED APT repository. Users must add [trusted=yes] to their sources entry."
+            echo "APT repository is **unsigned** (no \`APT_SIGNING_PRIVATE_KEY\` secret). Add the secret and re-run to publish a signed repo." >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+          GPG_OPTS=(--batch --yes)
+          if [ -n "$APT_SIGNING_PASSPHRASE" ]; then
+            GPG_OPTS+=(--pinentry-mode loopback --passphrase "$APT_SIGNING_PASSPHRASE")
+          fi
+          printf '%s' "$APT_SIGNING_PRIVATE_KEY" | gpg "${GPG_OPTS[@]}" --import
+          KEYID=$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
+          REL=site/dists/stable/Release
+          gpg "${GPG_OPTS[@]}" -u "$KEYID" --armor --detach-sign -o "$REL.gpg" "$REL"
+          gpg "${GPG_OPTS[@]}" -u "$KEYID" --armor --clearsign -o site/dists/stable/InRelease "$REL"
+          gpg --armor --export "$KEYID" > site/stui-archive-keyring.asc
+          ls -la site/dists/stable/ site/stui-archive-keyring.asc
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  publish-pages:
+    name: Publish Repositories to GitHub Pages
+    needs: [prepare, build-pages-site]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
