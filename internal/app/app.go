@@ -18,6 +18,7 @@ import (
 
 	"stui/internal/bundle"
 	sftpclient "stui/internal/sftp/client"
+	"stui/internal/ssh/forward"
 	"stui/internal/ssh/master"
 	"stui/internal/ssh/shell"
 	"stui/internal/ssh/socket"
@@ -62,6 +63,11 @@ type AppModel struct {
 	HostList   hostlist.Model
 	Connecting connecting.Model
 	Footer     helpfooter.Model
+
+	// ForwardMgr establishes and cancels runtime port forwards on live
+	// master connections via the ssh control interface (-O forward/cancel);
+	// the rules themselves are managed in the Port Forwards tab.
+	ForwardMgr *forward.Manager
 
 	// Background Services
 	MasterManager *master.Manager
@@ -172,6 +178,7 @@ func New(cfg AppConfig) *AppModel {
 		SessionHub:     sessionhub.New(dummyHost, nil, w, contentH),
 		Footer:         footerModel,
 		MasterManager:  master.NewManager(b),
+		ForwardMgr:     forward.NewManager(),
 		Bundle:         b,
 	}
 	app.HostList.SetWarnings(warnings)
@@ -869,6 +876,21 @@ func (m *AppModel) Tabs() []ScreenTab {
 		})
 		idx++
 
+		// Port Forwards tab: only available while a connection is live, and
+		// it always manages the connected host's rules. Placed before the
+		// optional Tmux tab so Tmux remains the last tab.
+		if fwAlias, active := m.connectedForwardHost(); active && alias == fwAlias {
+			tabs = append(tabs, ScreenTab{
+				Index:    idx,
+				Type:     TabTypeForwards,
+				Host:     alias,
+				Screen:   ScreenHostList,
+				Title:    "Port Forwards",
+				IsActive: m.ActiveScreen == ScreenHostList && m.HostList.ActiveTab() == hostlist.TabForwards,
+			})
+			idx++
+		}
+
 		// Tmux Tab (only when the post-connect probe found tmux on the host)
 		if sess.TmuxSupported {
 			tabs = append(tabs, ScreenTab{
@@ -886,6 +908,20 @@ func (m *AppModel) Tabs() []ScreenTab {
 	return tabs
 }
 
+// connectedForwardHost returns the alias of the live connection whose rules
+// the Port Forwards tab manages, and whether such a connection exists. With
+// the single-connection policy this is the one live session. Consistent with
+// syncHostStates, membership in the sessions table is the source of truth
+// for "connected".
+func (m *AppModel) connectedForwardHost() (string, bool) {
+	for _, alias := range m.SessionOrder {
+		if sess, ok := m.Sessions[alias]; ok && sess != nil {
+			return alias, true
+		}
+	}
+	return "", false
+}
+
 // SwitchToTab switches the active view directly to the target tab.
 func (m *AppModel) SwitchToTab(tab ScreenTab) tea.Cmd {
 	m.ActiveTabType = tab.Type
@@ -900,6 +936,12 @@ func (m *AppModel) SwitchToTab(tab ScreenTab) tea.Cmd {
 		m.ActiveScreen = ScreenHostList
 		m.HostList.SetActiveTab(hostlist.TabKeys)
 		m.Footer.SetState(helpfooter.ScreenKeyList)
+		return nil
+
+	case TabTypeForwards:
+		m.ActiveScreen = ScreenHostList
+		m.HostList.SetActiveTab(hostlist.TabForwards)
+		m.Footer.SetState(helpfooter.ScreenForwards)
 		return nil
 
 	case TabTypeSSHSession:
@@ -1079,9 +1121,18 @@ func (m *AppModel) disconnectAllSessions() tea.Cmd {
 func (m *AppModel) syncFooterState() {
 	switch m.ActiveScreen {
 	case ScreenHostList:
-		if m.HostList.ActiveTab() == hostlist.TabKeys {
+		switch m.HostList.ActiveTab() {
+		case hostlist.TabKeys:
 			m.Footer.SetState(helpfooter.ScreenKeyList)
-		} else {
+		case hostlist.TabForwards:
+			// The forwards tab's rule list and its add/edit form expose
+			// different keybindings, so the footer tracks both.
+			if m.HostList.ForwardsFormOpen() {
+				m.Footer.SetState(helpfooter.ScreenForwardsForm)
+			} else {
+				m.Footer.SetState(helpfooter.ScreenForwards)
+			}
+		default:
 			m.Footer.SetState(helpfooter.ScreenHostList)
 		}
 	case ScreenConnecting:
@@ -1222,6 +1273,12 @@ func (m *AppModel) startConnectCmd(host sshconfig.HostEntry) tea.Cmd {
 		if m.Bundle != nil {
 			opts = append(opts, master.WithBundle(m.Bundle))
 		}
+		// On-login port forwarding rules ride along as -L/-R flags on the
+		// master command; the rest can be toggled at runtime via ForwardMgr.
+		if fwdArgs := sshconfig.Args(host.Forwards); len(fwdArgs) > 0 {
+			log.Printf("[app] Adding on-login forward args for %q: %v", host.Alias, fwdArgs)
+			opts = append(opts, master.WithExtraArgs(fwdArgs...))
+		}
 		opts = append(opts, master.WithCmdHook(func(cmd *exec.Cmd) {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
 			// Make ssh a session leader with the PTY slave as controlling
@@ -1310,6 +1367,7 @@ func (m *AppModel) isModalActive() bool {
 // has an entry in m.Sessions, regardless of which code path last touched the
 // badge (config reloads, error banners, stale state updates, ...). Hosts in
 // the transient StateLost state keep their badge until they reconnect.
+// It also refreshes the Port Forwards tab's live connection context.
 func (m *AppModel) syncHostStates() {
 	for _, h := range m.HostList.Hosts() {
 		if h.ConnectionState == sshconfig.StateLost {
@@ -1324,6 +1382,22 @@ func (m *AppModel) syncHostStates() {
 			m.HostList.SetHostState(h.Alias, desired)
 		}
 	}
+
+	// Feed the connected host's live connection state to the Port Forwards
+	// tab so its ● / connection indicators stay current. The tab only exists
+	// while a connection is live; when it drops, leave the tab.
+	fwAlias, connected := m.connectedForwardHost()
+	var fwActive map[string]bool
+	if connected {
+		if sess, ok := m.Sessions[fwAlias]; ok && sess != nil {
+			fwActive = forwardActiveKeys(sess.ActiveForwards)
+		}
+	}
+	m.HostList.SetForwardContext(fwAlias, connected, fwActive)
+	if !connected && m.HostList.ActiveTab() == hostlist.TabForwards {
+		m.HostList.SetActiveTab(hostlist.TabHosts)
+	}
+
 }
 
 func (m *AppModel) launchSFTPCmd(host, socketPath string, session *master.MasterSession) tea.Cmd {

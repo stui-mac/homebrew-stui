@@ -552,13 +552,15 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 		t.Fatalf("expected staging-server SFTP screen, got screen=%d host=%s", app.ActiveScreen, app.ActiveHost)
 	}
 
-	// 6. Only one server has tabs now (Hosts, Keys, SSH, Shell, SFTP)
+	// 6. Only one server has tabs now (Hosts, Keys, SSH, Shell, SFTP, and the
+	// connection-scoped Port Forwards tab at the end)
 	tabs := app.Tabs()
-	if len(tabs) != 5 {
-		t.Fatalf("expected 5 tabs (Hosts + Keys + 3 for the single server), got %d: %#v", len(tabs), tabs)
+	if len(tabs) != 6 {
+		t.Fatalf("expected 6 tabs (Hosts + Keys + 3 for the single server + Port Forwards), got %d: %#v", len(tabs), tabs)
 	}
 	if tabs[0].Title != "Hosts" || tabs[1].Title != "Keys" ||
-		tabs[2].Title != "staging-server (SSH)" || tabs[3].Title != "staging-server (Shell)" || tabs[4].Title != "staging-server (SFTP)" {
+		tabs[2].Title != "staging-server (SSH)" || tabs[3].Title != "staging-server (Shell)" || tabs[4].Title != "staging-server (SFTP)" ||
+		tabs[5].Title != "Port Forwards" || tabs[5].Type != TabTypeForwards || tabs[5].Host != "staging-server" {
 		t.Fatalf("unexpected tab layout: %#v", tabs)
 	}
 
@@ -581,6 +583,93 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 	}
 }
 
+func TestAppModel_ForwardsTabOwnsTextKeys(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app := New(AppConfig{ConfigPath: cfgPath})
+	defer func() { _ = app.Shutdown() }()
+
+	// Establish a (mock) connection so the Port Forwards tab exists.
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+
+	// Switch to the Port Forwards tab.
+	var fwIndex int
+	for _, tab := range app.Tabs() {
+		if tab.Type == TabTypeForwards {
+			fwIndex = tab.Index
+		}
+	}
+	if fwIndex == 0 {
+		t.Fatal("expected a Port Forwards tab while connected")
+	}
+	_, _ = app.Update(SwitchToTabMsg{Index: fwIndex})
+	if app.HostList.ActiveTab() != hostlist.TabForwards {
+		t.Fatalf("expected TabForwards active, got %v", app.HostList.ActiveTab())
+	}
+
+	// Open the add-rule form, move to the Listen field and type "localhost":
+	// the 'h' must reach the text field instead of toggling help.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	for _, r := range "localhost" {
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if view := app.View(); !strings.Contains(view, "localhost") {
+		t.Errorf("expected typed text in the Listen field, got:\n%s", view)
+	}
+
+	// Digits typed into a field (e.g. port "9000") must not switch tabs.
+	for _, r := range "9000" {
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if app.HostList.ActiveTab() != hostlist.TabForwards {
+		t.Errorf("digit keys must not navigate tabs on the Port Forwards tab, got %v", app.HostList.ActiveTab())
+	}
+	if view := app.View(); !strings.Contains(view, "localhost9000") {
+		t.Errorf("expected digits appended to the field, got:\n%s", view)
+	}
+}
+
+func TestAppModel_ForwardsTabListModeDigitNavigation(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app := New(AppConfig{ConfigPath: cfgPath})
+	defer func() { _ = app.Shutdown() }()
+
+	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
+	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
+	_, _ = app.Update(MasterStateMsg{
+		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
+	})
+
+	var fwIndex int
+	for _, tab := range app.Tabs() {
+		if tab.Type == TabTypeForwards {
+			fwIndex = tab.Index
+		}
+	}
+	_, _ = app.Update(SwitchToTabMsg{Index: fwIndex})
+
+	// In the rule LIST view (no form open) digits navigate tabs like on any
+	// other screen: '1' goes back to Hosts.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if app.HostList.ActiveTab() != hostlist.TabHosts {
+		t.Fatalf("digit navigation should work in the forwards list view, tab=%v", app.HostList.ActiveTab())
+	}
+
+	// And back to the forwards tab, opening the form: digits must NOT
+	// navigate there since they are typeable text.
+	_, _ = app.Update(SwitchToTabMsg{Index: fwIndex})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	if app.HostList.ActiveTab() != hostlist.TabForwards {
+		t.Fatalf("digit while the rule form is open must not navigate, tab=%v", app.HostList.ActiveTab())
+	}
+}
+
 func TestAppModel_TabsWhenNotConnected(t *testing.T) {
 	cfgPath := createTestSSHConfig(t)
 	cfg := AppConfig{
@@ -593,7 +682,8 @@ func TestAppModel_TabsWhenNotConnected(t *testing.T) {
 		_ = app.Shutdown()
 	}()
 
-	// 1. Check initial tabs when not connected
+	// 1. Check initial tabs when not connected: the Port Forwards tab is
+	// connection-scoped and therefore absent.
 	tabs := app.Tabs()
 	if len(tabs) != 2 {
 		t.Fatalf("expected 2 tabs when not connected (Hosts, Keys), got %d: %#v", len(tabs), tabs)
@@ -609,6 +699,9 @@ func TestAppModel_TabsWhenNotConnected(t *testing.T) {
 	view := app.View()
 	if !strings.Contains(view, "1: Hosts") || !strings.Contains(view, "2: Keys") {
 		t.Fatalf("expected view to render '1: Hosts' and '2: Keys' tabs, got:\n%s", view)
+	}
+	if strings.Contains(view, "Port Forwards") {
+		t.Fatalf("expected no Port Forwards tab without a connection, got:\n%s", view)
 	}
 
 	// 3. Switch to Keys tab via Tab key
@@ -641,22 +734,30 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
 	})
 
-	// Before the probe result arrives: no tmux tab (Hosts, Keys, SSH, Shell, SFTP).
-	if tabs := app.Tabs(); len(tabs) != 5 {
-		t.Fatalf("expected 5 tabs before tmux probe result, got %d: %#v", len(tabs), tabs)
+	// Before the probe result arrives: no tmux tab (Hosts, Keys, SSH, Shell,
+	// SFTP, plus the connection-scoped Port Forwards tab at the end).
+	if tabs := app.Tabs(); len(tabs) != 6 {
+		t.Fatalf("expected 6 tabs before tmux probe result, got %d: %#v", len(tabs), tabs)
+	}
+	if last := app.Tabs(); last[len(last)-1].Title != "Port Forwards" {
+		t.Fatalf("expected Port Forwards tab last, got %#v", last)
 	}
 
-	// Probe reports tmux available: a "prod-server (Tmux)" tab appears.
+	// Probe reports tmux available: a "prod-server (Tmux)" tab appears after
+	// the Port Forwards tab, keeping Tmux last.
 	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "prod-server", Available: true})
 	tabs := app.Tabs()
-	if len(tabs) != 6 {
-		t.Fatalf("expected 6 tabs after positive tmux probe, got %d: %#v", len(tabs), tabs)
+	if len(tabs) != 7 {
+		t.Fatalf("expected 7 tabs after positive tmux probe, got %d: %#v", len(tabs), tabs)
 	}
-	tmuxTab := tabs[5]
+	if tabs[5].Title != "Port Forwards" {
+		t.Fatalf("expected Port Forwards tab at 6 before tmux, got %#v", tabs[5])
+	}
+	tmuxTab := tabs[6]
 	if tmuxTab.Type != TabTypeTmux || tmuxTab.Title != "prod-server (Tmux)" || tmuxTab.Host != "prod-server" {
 		t.Fatalf("unexpected tmux tab: %#v", tmuxTab)
 	}
-	if !strings.Contains(app.View(), "6: prod-server (Tmux)") {
+	if !strings.Contains(app.View(), "7: prod-server (Tmux)") {
 		t.Errorf("expected header to render the tmux tab, got %q", app.View())
 	}
 
@@ -667,7 +768,7 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 
 	// A negative probe for a (hypothetical) other host leaves the tab set alone.
 	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "staging-server", Available: false})
-	if tabs := app.Tabs(); len(tabs) != 6 {
+	if tabs := app.Tabs(); len(tabs) != 7 {
 		t.Fatalf("expected tab set unchanged by unrelated probe, got %d", len(tabs))
 	}
 }

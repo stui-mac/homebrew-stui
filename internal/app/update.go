@@ -12,6 +12,7 @@ import (
 	"stui/internal/sshconfig"
 	"stui/internal/sshkey"
 	"stui/internal/ui/connecting"
+	"stui/internal/ui/forwardview"
 	"stui/internal/ui/helpfooter"
 	"stui/internal/ui/hostlist"
 	"stui/internal/ui/sessionhub"
@@ -75,6 +76,15 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(sub...)
 		}
 		cmds = append(cmds, sub...)
+
+	case forwardview.SavedMsg:
+		cmds = append(cmds, m.handleSaveForwardsMsg(msg)...)
+
+	case forwardview.ToggleMsg:
+		cmds = append(cmds, m.handleToggleForwardMsg(msg)...)
+
+	case ForwardDoneMsg:
+		cmds = append(cmds, m.handleForwardDoneMsg(msg)...)
 
 	case hostlist.SaveHostMsg:
 		cmds = append(cmds, m.handleSaveHostMsg(msg)...)
@@ -334,6 +344,10 @@ func (m *AppModel) handleMasterStateMsg(msg MasterStateMsg) []tea.Cmd {
 		m.Sessions[hostAlias] = sess
 		m.trackSessionOrder(hostAlias)
 
+		// On-login forwarding rules rode the master command as -L/-R flags,
+		// so they count as established from the start.
+		sess.ActiveForwards = seedOnLoginForwards(hostEntry.Forwards)
+
 		m.ActiveHost = hostAlias
 		m.ActiveScreen = ScreenSessionHub
 		m.ActiveTabType = TabTypeSSHSession
@@ -528,6 +542,13 @@ func (m *AppModel) handleShellDropDetectedMsg(msg shellrunner.ShellDropDetectedM
 func (m *AppModel) handleSaveHostMsg(msg hostlist.SaveHostMsg) []tea.Cmd {
 	var cmds []tea.Cmd
 	log.Printf("[app] Saving host entry %q (original=%q)", msg.Host.Alias, msg.OriginalAlias)
+	// The host form does not edit port forwarding rules: carry the existing
+	// rules over so saving a host never wipes its forwards.
+	if len(msg.Host.Forwards) == 0 {
+		if orig := findHost(m.HostList.Hosts(), msg.OriginalAlias); orig != nil {
+			msg.Host.Forwards = orig.Forwards
+		}
+	}
 	saved, err := sshconfig.SaveHostEntry(m.Config.ConfigPath, msg.Host, msg.OriginalAlias)
 	if err != nil {
 		log.Printf("[app] Error saving host %q: %v", msg.Host.Alias, err)
@@ -1222,19 +1243,33 @@ func (m *AppModel) embeddedTerminalKey(msg tea.KeyMsg) (tea.Cmd, bool) {
 // globalKeyMsg applies application-level key bindings. The bool reports an
 // early return; otherwise the key is left for screen delegation.
 func (m *AppModel) globalKeyMsg(msg tea.KeyMsg) (tea.Cmd, bool) {
+	// While the Port Forwards tab is active, keys belong to the embedded
+	// forwarding view; quit shortcuts still apply. Global bindings that
+	// would swallow typed text are disabled only while the add/edit rule
+	// form is open (see forwardsForm below).
+	forwardsTab := m.ActiveScreen == ScreenHostList && m.HostList.ActiveTab() == hostlist.TabForwards
+	// While the add/edit rule form is open, every key belongs to the form's
+	// text fields (typing "localhost", port "9000"), so global bindings that
+	// would swallow them are disabled. In the rule list view no text input
+	// happens, so normal navigation (digits, help) keeps working.
+	forwardsForm := forwardsTab && m.HostList.ForwardsFormOpen()
+
 	switch msg.String() {
 	case "ctrl+c":
 		_ = m.Shutdown()
 		return tea.Quit, true
 
 	case "q":
-		if m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() {
+		// On the Port Forwards tab "q" means "back to hosts" (handled by
+		// the host list); quitting stays available everywhere else.
+		if m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !forwardsTab {
 			_ = m.Shutdown()
 			return tea.Quit, true
 		}
 
 	case "?", "h", "H":
-		if (m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !m.HostList.IsFiltering()) || m.ActiveScreen == ScreenSessionHub {
+		if !forwardsForm &&
+			((m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !m.HostList.IsFiltering()) || m.ActiveScreen == ScreenSessionHub) {
 			m.Footer.ToggleShowAll()
 			m.updateLayoutSizes()
 			return nil, true
@@ -1242,7 +1277,7 @@ func (m *AppModel) globalKeyMsg(msg tea.KeyMsg) (tea.Cmd, bool) {
 
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		// Direct tab navigation by number (e.g. '1' -> Hosts, '5' -> SFTP).
-		if !m.isModalActive() && (m.ActiveScreen != ScreenHostList || !m.HostList.IsFiltering()) {
+		if !forwardsForm && !m.isModalActive() && (m.ActiveScreen != ScreenHostList || !m.HostList.IsFiltering()) {
 			tabNum := int(msg.Runes[0] - '0')
 			tabs := m.Tabs()
 			for _, t := range tabs {

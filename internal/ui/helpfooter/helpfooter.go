@@ -17,6 +17,8 @@ type ScreenState int
 const (
 	ScreenHostList ScreenState = iota
 	ScreenKeyList
+	ScreenForwards
+	ScreenForwardsForm
 	ScreenConnecting
 	ScreenSessionHub
 	ScreenSFTP
@@ -47,6 +49,20 @@ type KeyMap struct {
 	AgentAdd     key.Binding
 	DeleteKey    key.Binding
 	ReloadConf   key.Binding
+
+	// Port Forwards tab
+	FwdAdd     key.Binding
+	FwdEdit    key.Binding
+	FwdDelete  key.Binding
+	FwdOnLogin key.Binding
+	FwdToggle  key.Binding
+	FwdBack    key.Binding
+
+	// Port Forwards add/edit form
+	FwdField    key.Binding
+	FwdToggleK  key.Binding
+	FwdSave     key.Binding
+	FwdFormBack key.Binding
 
 	// Connecting
 	CancelConnect key.Binding
@@ -112,6 +128,18 @@ func DefaultKeyMap() KeyMap {
 		AgentAdd:     key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "load agent")),
 		DeleteKey:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete key")),
 		ReloadConf:   key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
+
+		FwdAdd:     key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add rule")),
+		FwdEdit:    key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit rule")),
+		FwdDelete:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete rule")),
+		FwdOnLogin: key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "on-login")),
+		FwdToggle:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "establish/cancel")),
+		FwdBack:    key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to hosts")),
+
+		FwdField:    key.NewBinding(key.WithKeys("tab", "up", "down"), key.WithHelp("tab/↑/↓", "field")),
+		FwdToggleK:  key.NewBinding(key.WithKeys("left", "right"), key.WithHelp("←/→", "toggle")),
+		FwdSave:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save rule")),
+		FwdFormBack: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 
 		CancelConnect: key.NewBinding(key.WithKeys("esc", "q", "ctrl+c"), key.WithHelp("ctrl+c", "interrupt")),
 		ScrollLogs:    key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "scroll")),
@@ -190,6 +218,11 @@ func (m *Model) SetState(s ScreenState) {
 	m.activeState = s
 }
 
+// State returns the currently active screen state.
+func (m Model) State() ScreenState {
+	return m.activeState
+}
+
 // SetTmuxSupported toggles the tmux binding in the session hub help.
 func (m *Model) SetTmuxSupported(supported bool) {
 	m.tmuxSupported = supported
@@ -227,6 +260,15 @@ func (m Model) ShortHelp() []key.Binding {
 		return []key.Binding{m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
 	case ScreenKeyList:
 		return []key.Binding{m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
+	case ScreenForwards:
+		// No Help/Quit bindings here: on this tab "h" is reserved for text
+		// input and "q" means "back" (list mode) or nothing (form mode) —
+		// esc is the universal way out, quit is ctrl+c.
+		return []key.Binding{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf}
+	case ScreenForwardsForm:
+		// Add/edit rule form: only the form bindings apply; no reload (r is
+		// typeable text), no tab switching (tab navigates fields).
+		return []key.Binding{m.keys.FwdToggleK, m.keys.FwdField, m.keys.FwdSave, m.keys.FwdFormBack}
 	case ScreenConnecting:
 		return []key.Binding{m.keys.CancelConnect}
 	case ScreenSessionHub:
@@ -336,6 +378,15 @@ func (m Model) FullHelp() [][]key.Binding {
 			{m.keys.Up, m.keys.Down, m.keys.SwitchTab},
 			{m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey},
 			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
+		}
+	case ScreenForwards:
+		return [][]key.Binding{
+			{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle},
+			{m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf},
+		}
+	case ScreenForwardsForm:
+		return [][]key.Binding{
+			{m.keys.FwdToggleK, m.keys.FwdField, m.keys.FwdSave, m.keys.FwdFormBack},
 		}
 	case ScreenConnecting:
 		return [][]key.Binding{

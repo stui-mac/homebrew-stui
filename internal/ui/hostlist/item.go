@@ -146,6 +146,9 @@ func (d HostDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 	if len(item.Host.IdentityFiles) > 0 {
 		metaParts = append(metaParts, fmt.Sprintf("keys: %d", len(item.Host.IdentityFiles)))
 	}
+	if len(item.Host.Forwards) > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("fwds: %d", len(item.Host.Forwards)))
+	}
 	if len(metaParts) > 0 {
 		details += "  " + metaStyle.Render(strings.Join(metaParts, " • "))
 	}

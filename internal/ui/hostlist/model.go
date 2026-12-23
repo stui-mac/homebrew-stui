@@ -12,6 +12,7 @@ import (
 
 	"stui/internal/sshconfig"
 	"stui/internal/sshkey"
+	"stui/internal/ui/forwardview"
 	"stui/internal/ui/theme"
 )
 
@@ -31,6 +32,8 @@ const (
 	TabHosts Tab = iota
 	// TabKeys represents the SSH Keys and Identities tab.
 	TabKeys
+	// TabForwards represents the Port Forwarding tab of the selected host.
+	TabForwards
 )
 
 // DialogState indicates which modal dialog is currently visible.
@@ -72,6 +75,15 @@ type Model struct {
 	assignKeyDialog    AssignKeyToHostDialog
 	errorDialog        ErrorDialog
 
+	// forwardsView manages the port forwarding rules of the host selected
+	// in the Hosts tab; it is created lazily when the Forwards tab is first
+	// opened. fwdAlias/fwdConnected/fwdActive carry the live connection
+	// context pushed in by the app via SetForwardContext.
+	forwardsView *forwardview.Model
+	fwdAlias     string
+	fwdConnected bool
+	fwdActive    map[string]bool
+
 	// returnToDialogAfterError remembers which dialog to restore once the
 	// error dialog is dismissed (e.g. back to the host form with input intact).
 	returnToDialogAfterError DialogState
@@ -110,7 +122,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 			key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit host")),
 			key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "pick identity")),
 			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete host")),
-			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "keys tab")),
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
 			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
 		}
 	}
@@ -132,7 +144,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 			key.NewBinding(key.WithKeys("v", "enter"), key.WithHelp("v/enter", "view pubkey")),
 			key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "add to agent")),
 			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete key")),
-			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "hosts tab")),
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
 			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
 		}
 	}
@@ -165,8 +177,13 @@ func (m Model) ActiveTab() Tab {
 }
 
 // SetActiveTab sets the currently active tab.
+// SetActiveTab switches the management tab, syncing the embedded port
+// forwarding view when the Forwards tab is activated.
 func (m *Model) SetActiveTab(tab Tab) {
 	m.activeTab = tab
+	if tab == TabForwards {
+		m.syncForwardsView()
+	}
 }
 
 // IsDialogOpen reports whether any modal dialog is currently active.
@@ -299,6 +316,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 		m.SetHosts(msg.Hosts)
 		m.SetWarnings(msg.Warnings)
+		if m.activeTab == TabForwards {
+			// Refresh the rule list from the reloaded config.
+			m.syncForwardsView()
+		}
 
 	case KeysLoadedMsg:
 		m.SetKeys(msg.Keys)
@@ -310,6 +331,33 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	// 1. Route events to active Modal Dialog if open
 	if m.activeDialog != DialogNone {
 		return m.updateDialog(msg)
+	}
+
+	// 1b. The Port Forwarding tab owns all input while active: keys go to
+	// the embedded forwarding view (including Tab, which navigates its form
+	// fields), esc/q (IsClosed) returns to the Hosts tab.
+	if m.activeTab == TabForwards {
+		if keyMsg, ok := msg.(tea.KeyMsg); ok {
+			// 'r' reloads the config — but only outside the add/edit form,
+			// where 'r' is typeable text.
+			if keyMsg.String() == "r" && !m.ForwardsFormOpen() {
+				return m, tea.Batch(m.ReloadCmd(), m.ReloadKeysCmd())
+			}
+		}
+		if m.forwardsView == nil {
+			m.syncForwardsView()
+		}
+		if m.forwardsView != nil {
+			model, cmd := m.forwardsView.Update(msg)
+			*m.forwardsView = model
+			if model.IsClosed() {
+				m.forwardsView = nil
+				m.activeTab = TabHosts
+				return m, nil
+			}
+			return m, cmd
+		}
+		return m, nil
 	}
 
 	// 2. Normal tab and list navigation
@@ -328,6 +376,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 		switch keyMsg.String() {
 		case "tab":
+			// Cycle Hosts <-> Keys. The Port Forwards tab is not part of
+			// this cycle: it is connection-scoped, entered via the header
+			// tab, and left with esc/q.
 			if m.activeTab == TabHosts {
 				m.activeTab = TabKeys
 			} else {
@@ -645,32 +696,86 @@ func (m Model) View() string {
 	}
 
 	// 3. Render Active Tab Content
-	if m.activeTab == TabHosts {
+	switch m.activeTab {
+	case TabHosts:
 		view.WriteString(m.hostList.View())
-	} else {
+	case TabKeys:
 		view.WriteString(m.keyList.View())
+	case TabForwards:
+		if m.forwardsView != nil {
+			view.WriteString(m.forwardsView.View())
+		} else {
+			view.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(
+				"Connect to a host to manage its port forwarding rules."))
+		}
 	}
 
 	return view.String()
 }
 
-func (m Model) renderTabBar() string {
-	hostsCount := len(m.hosts)
-	keysCount := len(m.keys)
-
-	hostsLabel := fmt.Sprintf("  1: Hosts (%d)  ", hostsCount)
-	keysLabel := fmt.Sprintf("  2: Keys & Identities (%d)  ", keysCount)
-
-	var hostsTab, keysTab string
-	if m.activeTab == TabHosts {
-		hostsTab = theme.ActiveActionButtonStyle.Render(hostsLabel)
-		keysTab = theme.ActionButtonStyle.Render(keysLabel)
-	} else {
-		hostsTab = theme.ActionButtonStyle.Render(hostsLabel)
-		keysTab = theme.ActiveActionButtonStyle.Render(keysLabel)
+// SetForwardContext refreshes the live connection context of the Port
+// Forwarding tab. The app calls it on every update cycle with the connected
+// host's state (alias, connected, active rule keys); an empty alias means no
+// connection and dismisses the view.
+func (m *Model) SetForwardContext(alias string, connected bool, active map[string]bool) {
+	m.fwdAlias = alias
+	m.fwdConnected = connected
+	m.fwdActive = active
+	// Always sync while the tab is active — no change detection here: a
+	// missed detection would leave the view stale until the user navigates
+	// away and back. SetHost itself no-ops on an unchanged context, so form
+	// state survives and the cost is nil.
+	if m.activeTab == TabForwards {
+		m.syncForwardsView()
 	}
+}
 
-	return lipgloss.JoinHorizontal(lipgloss.Center, hostsTab, keysTab)
+// syncForwardsView (re)creates the embedded forwarding view for the host of
+// the current forward context, using the live connection state. An empty
+// context (no live connection) clears the view.
+func (m *Model) syncForwardsView() {
+	entry := m.hostByAlias(m.fwdAlias)
+	if entry == nil {
+		m.forwardsView = nil
+		return
+	}
+	if m.forwardsView == nil {
+		view := forwardview.New(*entry, m.fwdConnected, m.fwdActive, m.width, m.height)
+		m.forwardsView = &view
+		return
+	}
+	m.forwardsView.SetHost(*entry, m.fwdConnected, m.fwdActive)
+}
+
+func (m *Model) hostByAlias(alias string) *sshconfig.HostEntry {
+	if alias == "" {
+		return nil
+	}
+	for i := range m.hosts {
+		if strings.EqualFold(m.hosts[i].Alias, alias) {
+			h := m.hosts[i]
+			return &h
+		}
+	}
+	return nil
+}
+
+// ForwardsFormOpen reports whether the Port Forwards tab is active and its
+// add/edit rule form is currently shown.
+func (m Model) ForwardsFormOpen() bool {
+	return m.activeTab == TabForwards && m.forwardsView != nil && m.forwardsView.FormOpen()
+}
+
+func sameForwardActive(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // SelectedHost returns the currently highlighted HostEntry or nil if none.
@@ -743,6 +848,9 @@ func (m *Model) SetSize(width, height int) {
 	}
 	m.hostList.SetSize(width, listH)
 	m.keyList.SetSize(width, listH)
+	if m.forwardsView != nil {
+		m.forwardsView.SetSize(width, listH)
+	}
 }
 
 // SetWarnings updates validation/lint warnings.

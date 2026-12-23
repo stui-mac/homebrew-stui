@@ -13,12 +13,13 @@ import (
 
 // KeyGenDialog is an interactive modal form for generating a new SSH key.
 type KeyGenDialog struct {
-	TypeIndex    int
-	KeyTypes     []string
-	Resident     bool
-	PathInput    textinput.Model
-	CommentInput textinput.Model
-	PassInput    textinput.Model
+	TypeIndex      int
+	KeyTypes       []string
+	Resident       bool
+	VerifyRequired bool
+	PathInput      textinput.Model
+	CommentInput   textinput.Model
+	PassInput      textinput.Model
 
 	focusedField int
 	width        int
@@ -41,15 +42,16 @@ func NewKeyGenDialog() KeyGenDialog {
 	pass.EchoCharacter = '•'
 
 	return KeyGenDialog{
-		TypeIndex:    0,
-		KeyTypes:     []string{"ed25519", "rsa", "ecdsa", "ed25519-sk", "ecdsa-sk"},
-		Resident:     false,
-		PathInput:    path,
-		CommentInput: comment,
-		PassInput:    pass,
-		focusedField: 0,
-		width:        60,
-		height:       14,
+		TypeIndex:      0,
+		KeyTypes:       []string{"ed25519", "rsa", "ecdsa", "ed25519-sk", "ecdsa-sk"},
+		Resident:       false,
+		VerifyRequired: false,
+		PathInput:      path,
+		CommentInput:   comment,
+		PassInput:      pass,
+		focusedField:   0,
+		width:          60,
+		height:         16,
 	}
 }
 
@@ -60,7 +62,7 @@ func (d KeyGenDialog) isFIDOType() bool {
 
 func (d KeyGenDialog) totalFields() int {
 	if d.isFIDOType() {
-		return 5
+		return 6
 	}
 	return 4
 }
@@ -111,8 +113,12 @@ func (d *KeyGenDialog) Update(msg tea.Msg) (bool, *sshkey.KeyGenOptions, tea.Cmd
 				d.TypeIndex = (d.TypeIndex + len(d.KeyTypes) - 1) % len(d.KeyTypes)
 				d.updateDefaultFilename()
 				return false, nil, nil
-			} else if d.focusedField == 4 && d.isFIDOType() {
-				d.Resident = !d.Resident
+			} else if d.isFIDOType() && d.focusedField >= 4 {
+				if d.focusedField == 4 {
+					d.Resident = !d.Resident
+				} else {
+					d.VerifyRequired = !d.VerifyRequired
+				}
 				return false, nil, nil
 			}
 
@@ -121,14 +127,22 @@ func (d *KeyGenDialog) Update(msg tea.Msg) (bool, *sshkey.KeyGenOptions, tea.Cmd
 				d.TypeIndex = (d.TypeIndex + 1) % len(d.KeyTypes)
 				d.updateDefaultFilename()
 				return false, nil, nil
-			} else if d.focusedField == 4 && d.isFIDOType() {
-				d.Resident = !d.Resident
+			} else if d.isFIDOType() && d.focusedField >= 4 {
+				if d.focusedField == 4 {
+					d.Resident = !d.Resident
+				} else {
+					d.VerifyRequired = !d.VerifyRequired
+				}
 				return false, nil, nil
 			}
 
 		case " ":
-			if d.focusedField == 4 && d.isFIDOType() {
-				d.Resident = !d.Resident
+			if d.isFIDOType() && d.focusedField >= 4 {
+				if d.focusedField == 4 {
+					d.Resident = !d.Resident
+				} else {
+					d.VerifyRequired = !d.VerifyRequired
+				}
 				return false, nil, nil
 			}
 
@@ -139,11 +153,12 @@ func (d *KeyGenDialog) Update(msg tea.Msg) (bool, *sshkey.KeyGenOptions, tea.Cmd
 			}
 
 			opts := &sshkey.KeyGenOptions{
-				Type:       d.KeyTypes[d.TypeIndex],
-				Filename:   filename,
-				Comment:    strings.TrimSpace(d.CommentInput.Value()),
-				Passphrase: d.PassInput.Value(),
-				Resident:   d.isFIDOType() && d.Resident,
+				Type:           d.KeyTypes[d.TypeIndex],
+				Filename:       filename,
+				Comment:        strings.TrimSpace(d.CommentInput.Value()),
+				Passphrase:     d.PassInput.Value(),
+				Resident:       d.isFIDOType() && d.Resident,
+				VerifyRequired: d.isFIDOType() && d.VerifyRequired,
 			}
 			return true, opts, nil
 		}
@@ -208,6 +223,15 @@ func (d KeyGenDialog) View() string {
 			resBtn = theme.ActionButtonStyle.Render(" NO (file stub only) ")
 		}
 		inputs = append(inputs, resBtn)
+
+		labels = append(labels, "Verify Required:")
+		var vrBtn string
+		if d.VerifyRequired {
+			vrBtn = theme.ActiveActionButtonStyle.Render("[YES - Require PIN/Touch]")
+		} else {
+			vrBtn = theme.ActionButtonStyle.Render(" NO (key-only auth) ")
+		}
+		inputs = append(inputs, vrBtn)
 	}
 
 	var lines []string

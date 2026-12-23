@@ -286,6 +286,9 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 	// 6. RawConfig options
 	rawConfig := collectRawConfig(cfg, alias)
 
+	// 7. Port forwarding rules (StuiForward plus standard *Forward directives)
+	forwards := ParseForwardRules(rawConfig)
+
 	return HostEntry{
 		Alias:           alias,
 		HostName:        hostName,
@@ -293,6 +296,7 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 		Port:            port,
 		IdentityFiles:   identityFiles,
 		ProxyJump:       strings.TrimSpace(proxyJump),
+		Forwards:        forwards,
 		RawConfig:       rawConfig,
 		ConnectionState: StateDisconnected,
 	}
@@ -433,6 +437,20 @@ func SaveHostEntry(configPath string, host HostEntry, originalAlias string) (*Ho
 	}
 	if host.ProxyJump != "" {
 		newBlock.WriteString(fmt.Sprintf("    ProxyJump %s\n", strings.TrimSpace(host.ProxyJump)))
+	}
+	var forwardLines strings.Builder
+	for _, fw := range host.Forwards {
+		value, fwErr := fw.DirectiveValue()
+		if fwErr != nil {
+			return nil, fmt.Errorf("invalid port forwarding rule for host %q: %w", alias, fwErr)
+		}
+		forwardLines.WriteString(fmt.Sprintf("    %s %s\n", ForwardDirective, value))
+	}
+	if forwardLines.Len() > 0 {
+		// StuiForward is stui-specific; tell OpenSSH to ignore it so the
+		// master connection (launched with -F on this file) does not abort.
+		newBlock.WriteString("    IgnoreUnknown " + ForwardDirective + "\n")
+		newBlock.WriteString(forwardLines.String())
 	}
 
 	targetAlias := originalAlias

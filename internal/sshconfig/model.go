@@ -87,6 +87,10 @@ type HostEntry struct {
 	// ProxyJump is the configured jump host string.
 	ProxyJump string `json:"proxy_jump,omitempty"`
 
+	// Forwards lists the per-host port forwarding rules configured for this
+	// host (StuiForward / LocalForward / RemoteForward directives).
+	Forwards []ForwardRule `json:"forwards,omitempty"`
+
 	// RawConfig stores all resolved or raw configuration options for this host.
 	RawConfig map[string][]string `json:"raw_config,omitempty"`
 

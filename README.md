@@ -10,6 +10,7 @@ stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://f
 - **Reliable multiplexed connections** — each stui instance maintains one OpenSSH `ControlMaster` connection over a per-user control socket (`/tmp/stui-<uid>/`), which both the shell and the SFTP session share for fast, resilient reconnects.
 - **Full-screen shell handoff** — interactive shells take over the terminal directly (`tea.ExecProcess`), so `vim`, `tmux`, `htop`, and other TUI apps work natively with zero emulation overhead.
 - **Integrated SFTP browser** — dual-pane file transfer manager (list, upload, download, navigate), sharing the same multiplexed connection as your shell.
+- **Port forwarding** — per-host local (`-L`) and remote (`-R`) forwarding rules with an optional *on login* flag: on-login rules ride the master connection, the rest can be established or cancelled at runtime from the Port Forwards tab.
 - **Key management** — generate keys, view/copy public keys, import keys from your Yubikey, assign keys to hosts, and delete keys, all from the UI.
 - **Hardware security keys** — FIDO2/YubiKey support via OpenSSH's `ssh-sk-helper`, including a key-import dialog.
 - **OpenSSH discovery** — uses Homebrew's keg-only `openssh` when available, then falls back to the system OpenSSH; nothing is added to your `PATH`.

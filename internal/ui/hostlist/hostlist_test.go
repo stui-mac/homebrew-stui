@@ -198,16 +198,59 @@ func TestTabSwitching(t *testing.T) {
 		t.Errorf("expected active tab to be TabKeys, got %v", m.ActiveTab())
 	}
 
-	// Press Tab again to switch back to Hosts
+	// Press Tab again to cycle back to Hosts. The Port Forwards tab is not
+	// part of the tab-key cycle: it is connection-scoped, entered via the
+	// header tab, and left with esc/q (its form uses Tab for field
+	// navigation).
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	if m.ActiveTab() != TabHosts {
 		t.Errorf("expected active tab to be TabHosts, got %v", m.ActiveTab())
 	}
+}
 
-	// Press Tab to switch to Keys again
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if m.ActiveTab() != TabKeys {
-		t.Errorf("expected active tab to be TabKeys, got %v", m.ActiveTab())
+func TestForwardsTabShowsConnectedHost(t *testing.T) {
+	hosts := sampleHosts()
+	hosts[0].Forwards = []sshconfig.ForwardRule{
+		{ListenPort: 8080, TargetHost: "localhost", TargetPort: 80, OnLogin: true},
+	}
+	m := New(hosts, "", 100, 30)
+
+	// The tab manages the connected host pushed in via SetForwardContext.
+	m.SetForwardContext(hosts[0].Alias, true, map[string]bool{"-L 8080:localhost:80": true})
+	m.SetActiveTab(TabForwards)
+
+	view := m.View()
+	if !strings.Contains(view, hosts[0].Alias) {
+		t.Errorf("expected connected host alias in forwards view, got:\n%s", view)
+	}
+	if !strings.Contains(view, ":8080") || !strings.Contains(view, "localhost:80") {
+		t.Errorf("expected forwarding rule in view, got:\n%s", view)
+	}
+
+	// esc leaves the tab back to Hosts.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.ActiveTab() != TabHosts {
+		t.Errorf("expected esc to return to TabHosts, got %v", m.ActiveTab())
+	}
+}
+
+func TestSetForwardContextUpdatesForwardsView(t *testing.T) {
+	hosts := sampleHosts()
+	m := New(hosts, "", 100, 30)
+	m.SetActiveTab(TabForwards)
+
+	alias := hosts[0].Alias
+	m.SetForwardContext(alias, true, map[string]bool{"-L 8080:localhost:80": true})
+
+	view := m.View()
+	if !strings.Contains(view, "connected") {
+		t.Errorf("expected connected indicator, got:\n%s", view)
+	}
+
+	// Losing the connection clears the view (the tab is dismissed by the app).
+	m.SetForwardContext("", false, nil)
+	if strings.Contains(m.View(), hosts[0].Alias) {
+		t.Errorf("expected forwards view dismissed without a connection, got:\n%s", m.View())
 	}
 }
 

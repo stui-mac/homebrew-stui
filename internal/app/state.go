@@ -50,6 +50,30 @@ type ServerSession struct {
 	TmuxCurrent  string
 	HasSFTP      bool
 	LastScreen   Screen
+
+	// ActiveForwards tracks port forwarding rules established on this host's
+	// master connection, keyed by sshconfig.ForwardRule.Key() (direction +
+	// spec). Stores the full rule so deleted rules can still be cancelled at
+	// runtime (a deleted rule is gone from the config, so its spec must come
+	// from here). Seeded with the OnLogin rules at connect time and updated
+	// by runtime establish/cancel actions.
+	ActiveForwards map[string]sshconfig.ForwardRule
+}
+
+// ForwardActionMsg requests establishing or cancelling a port forward on a
+// host's live master connection. It is processed off the UI loop.
+type ForwardActionMsg struct {
+	Host   string
+	Rule   sshconfig.ForwardRule
+	Enable bool
+}
+
+// ForwardDoneMsg reports the result of a ForwardActionMsg.
+type ForwardDoneMsg struct {
+	Host   string
+	Rule   sshconfig.ForwardRule
+	Enable bool
+	Err    error
 }
 
 // ScreenTabType specifies the type of screen or action represented by a tab.
@@ -58,6 +82,7 @@ type ScreenTabType int
 const (
 	TabTypeHosts ScreenTabType = iota
 	TabTypeKeys
+	TabTypeForwards
 	TabTypeSSHSession
 	TabTypeSSHShell
 	TabTypeSFTP
