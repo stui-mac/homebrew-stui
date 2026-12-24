@@ -37,6 +37,11 @@ func TestHelpFooter_StatesAndRendering(t *testing.T) {
 	if !strings.Contains(v, "shell") || !strings.Contains(v, "sftp") || !strings.Contains(v, "disconnect") {
 		t.Errorf("expected sessionhub shortcuts in view, got %q", v)
 	}
+	// The hub is the master-connection info tab (tab 3): its footer must
+	// advertise q as the way back to the host list.
+	if !strings.Contains(v, "q") || !strings.Contains(v, "back to host list") {
+		t.Errorf("expected 'q' back-to-host-list shortcut in sessionhub view, got %q", v)
+	}
 
 	// SFTP state
 	m.SetState(ScreenSFTP)

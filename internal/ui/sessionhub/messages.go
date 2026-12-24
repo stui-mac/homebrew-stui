@@ -27,6 +27,12 @@ type LaunchSFTPMsg struct {
 	Session    *master.MasterSession
 }
 
+// OpenForwardsMsg requests opening the Port Forwards tab for the active
+// host: the runtime -L/-R rules that ride its live master connection.
+type OpenForwardsMsg struct {
+	Host string
+}
+
 // DisconnectMsg requests tearing down the master connection for the active host.
 type DisconnectMsg struct {
 	Host string

@@ -93,6 +93,7 @@ func TestClickActionAt_TriggersOperations(t *testing.T) {
 		{ButtonShell, "OpenShellMsg"},
 		{ButtonSFTP, "LaunchSFTPMsg"},
 		{ButtonTmux, "OpenTmuxMsg"},
+		{ButtonForwards, "OpenForwardsMsg"},
 		{ButtonDisconnect, "DisconnectMsg"},
 		{ButtonBack, "BackToHostListMsg"},
 	}
@@ -100,7 +101,8 @@ func TestClickActionAt_TriggersOperations(t *testing.T) {
 	labels := map[ActionButton]string{
 		ButtonShell:      "[S] Shell",
 		ButtonSFTP:       "[F] SFTP",
-		ButtonTmux:       "[T] tmux",
+		ButtonTmux:       "[T] Tmux",
+		ButtonForwards:   "[P] Forwards",
 		ButtonDisconnect: "[D] Disconnect",
 		ButtonBack:       "[B] Hosts",
 	}
@@ -133,6 +135,10 @@ func TestClickActionAt_TriggersOperations(t *testing.T) {
 			if _, ok := msg.(OpenTmuxMsg); !ok {
 				t.Errorf("expected OpenTmuxMsg, got %#v", msg)
 			}
+		case "OpenForwardsMsg":
+			if got, ok := msg.(OpenForwardsMsg); !ok || got.Host != host.Alias {
+				t.Errorf("expected OpenForwardsMsg for %q, got %#v", host.Alias, msg)
+			}
 		case "DisconnectMsg":
 			if got, ok := msg.(DisconnectMsg); !ok || got.Host != host.Alias {
 				t.Errorf("expected DisconnectMsg for %q, got %#v", host.Alias, msg)
@@ -154,7 +160,7 @@ func TestActionAtPoint_TmuxButtonGated(t *testing.T) {
 			t.Fatalf("tmux button present without tmux support")
 		}
 	}
-	if strings.Contains(m.View(), "[T] tmux") {
+	if strings.Contains(m.View(), "[T] Tmux") {
 		t.Errorf("tmux button rendered without tmux support")
 	}
 

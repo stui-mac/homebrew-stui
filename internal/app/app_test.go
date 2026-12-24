@@ -559,7 +559,7 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 		t.Fatalf("expected 6 tabs (Hosts + Keys + 3 for the single server + Port Forwards), got %d: %#v", len(tabs), tabs)
 	}
 	if tabs[0].Title != "Hosts" || tabs[1].Title != "Keys" ||
-		tabs[2].Title != "staging-server (SSH)" || tabs[3].Title != "staging-server (Shell)" || tabs[4].Title != "staging-server (SFTP)" ||
+		tabs[2].Title != "staging-server (SSH)" || tabs[3].Title != "Shell" || tabs[4].Title != "SFTP" ||
 		tabs[5].Title != "Port Forwards" || tabs[5].Type != TabTypeForwards || tabs[5].Host != "staging-server" {
 		t.Fatalf("unexpected tab layout: %#v", tabs)
 	}
@@ -743,7 +743,7 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 		t.Fatalf("expected Port Forwards tab last, got %#v", last)
 	}
 
-	// Probe reports tmux available: a "prod-server (Tmux)" tab appears after
+	// Probe reports tmux available: a "Tmux" tab appears after
 	// the Port Forwards tab, keeping Tmux last.
 	_, _ = app.Update(shellrunner.TmuxAvailableMsg{Host: "prod-server", Available: true})
 	tabs := app.Tabs()
@@ -754,16 +754,16 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 		t.Fatalf("expected Port Forwards tab at 6 before tmux, got %#v", tabs[5])
 	}
 	tmuxTab := tabs[6]
-	if tmuxTab.Type != TabTypeTmux || tmuxTab.Title != "prod-server (Tmux)" || tmuxTab.Host != "prod-server" {
+	if tmuxTab.Type != TabTypeTmux || tmuxTab.Title != "Tmux" || tmuxTab.Host != "prod-server" {
 		t.Fatalf("unexpected tmux tab: %#v", tmuxTab)
 	}
-	if !strings.Contains(app.View(), "7: prod-server (Tmux)") {
+	if !strings.Contains(app.View(), "7: Tmux") {
 		t.Errorf("expected header to render the tmux tab, got %q", app.View())
 	}
 
-	// The hub panel exposes the [T] tmux action for the probed host.
-	if !strings.Contains(app.View(), "[T] tmux") {
-		t.Errorf("expected session hub to render the [T] tmux action, got %q", app.View())
+	// The hub panel exposes the [T] Tmux action for the probed host.
+	if !strings.Contains(app.View(), "[T] Tmux") {
+		t.Errorf("expected session hub to render the [T] Tmux action, got %q", app.View())
 	}
 
 	// A negative probe for a (hypothetical) other host leaves the tab set alone.

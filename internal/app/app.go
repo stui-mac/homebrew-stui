@@ -860,7 +860,7 @@ func (m *AppModel) Tabs() []ScreenTab {
 			Type:     TabTypeSSHShell,
 			Host:     alias,
 			Screen:   ScreenSessionHub,
-			Title:    fmt.Sprintf("%s (Shell)", alias),
+			Title:    "Shell",
 			IsActive: m.ActiveScreen == ScreenSessionHub && m.ActiveHost == alias && m.ActiveTabType == TabTypeSSHShell,
 		})
 		idx++
@@ -871,7 +871,7 @@ func (m *AppModel) Tabs() []ScreenTab {
 			Type:     TabTypeSFTP,
 			Host:     alias,
 			Screen:   ScreenSFTP,
-			Title:    fmt.Sprintf("%s (SFTP)", alias),
+			Title:    "SFTP",
 			IsActive: m.ActiveScreen == ScreenSFTP && m.ActiveHost == alias,
 		})
 		idx++
@@ -898,7 +898,7 @@ func (m *AppModel) Tabs() []ScreenTab {
 				Type:     TabTypeTmux,
 				Host:     alias,
 				Screen:   ScreenSessionHub,
-				Title:    fmt.Sprintf("%s (Tmux)", alias),
+				Title:    "Tmux",
 				IsActive: m.ActiveScreen == ScreenSessionHub && m.ActiveHost == alias && m.ActiveTabType == TabTypeTmux,
 			})
 			idx++

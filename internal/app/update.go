@@ -133,6 +133,9 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionhub.OpenTmuxMsg:
 		return m, m.handleOpenTmuxMsg(msg)
 
+	case sessionhub.OpenForwardsMsg:
+		return m, m.handleOpenForwardsMsg(msg)
+
 	case tmuxTickMsg:
 		cmds = append(cmds, m.handleTmuxTickMsg()...)
 
@@ -733,6 +736,23 @@ func (m *AppModel) handleOpenTmuxMsg(msg sessionhub.OpenTmuxMsg) tea.Cmd {
 	log.Printf("[app] Opening embedded tmux for host %q (socket=%s)", msg.Host, msg.SocketPath)
 	if sess, ok := m.Sessions[msg.Host]; ok && sess != nil {
 		return m.openTmuxShell(sess)
+	}
+	return nil
+}
+
+// handleOpenForwardsMsg jumps to the Port Forwards tab of the connected
+// host, triggered by the "[P] Forwards" button/hotkey on the session hub.
+// The tab is only offered while a master connection is live (see Tabs);
+// this hub button is the shortcut from the connection info view.
+func (m *AppModel) handleOpenForwardsMsg(msg sessionhub.OpenForwardsMsg) tea.Cmd {
+	log.Printf("[app] Opening Port Forwards tab from session hub for host %q", msg.Host)
+	if sess, ok := m.Sessions[msg.Host]; !ok || sess == nil {
+		return nil
+	}
+	for _, t := range m.Tabs() {
+		if t.Type == TabTypeForwards && t.Host == msg.Host {
+			return m.SwitchToTab(t)
+		}
 	}
 	return nil
 }

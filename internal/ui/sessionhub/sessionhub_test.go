@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"stui/internal/sshconfig"
 )
@@ -42,8 +43,8 @@ func TestSessionHub_NavigationAndHotkeys(t *testing.T) {
 	}
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if m.ActiveButton != ButtonDisconnect {
-		t.Fatalf("expected button after Tab to be Disconnect, got %d", m.ActiveButton)
+	if m.ActiveButton != ButtonForwards {
+		t.Fatalf("expected button after Tab to be Forwards, got %d", m.ActiveButton)
 	}
 
 	// Test Hotkey 's'
@@ -109,7 +110,7 @@ func TestSessionHub_TmuxSupport(t *testing.T) {
 	m := New(host, nil, 80, 24)
 
 	// Without tmux support: no [T] button, hotkey is inert, navigation skips it.
-	if strings.Contains(m.View(), "[T] tmux") {
+	if strings.Contains(m.View(), "[T] Tmux") {
 		t.Errorf("expected no tmux button when tmux is unsupported, got %q", m.View())
 	}
 	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
@@ -117,15 +118,19 @@ func TestSessionHub_TmuxSupport(t *testing.T) {
 		t.Fatalf("expected nil cmd for 't' hotkey when tmux unsupported, got %#v", cmd())
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // Shell -> SFTP
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // SFTP -> Forwards
+	if m.ActiveButton != ButtonForwards {
+		t.Fatalf("expected navigation Shell -> SFTP -> Forwards, got %d", m.ActiveButton)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // Forwards -> Disconnect
 	if m.ActiveButton != ButtonDisconnect {
-		t.Fatalf("expected navigation to skip tmux button (Shell -> SFTP -> Disconnect), got %d", m.ActiveButton)
+		t.Fatalf("expected navigation to skip tmux button (… -> Forwards -> Disconnect), got %d", m.ActiveButton)
 	}
 
 	// With tmux support: button renders, hotkey fires OpenTmuxMsg, navigation
 	// includes the tmux button.
 	m.SetTmuxSupported(true)
-	if !strings.Contains(m.View(), "[T] tmux") {
+	if !strings.Contains(m.View(), "[T] Tmux") {
 		t.Errorf("expected tmux button when tmux is supported, got %q", m.View())
 	}
 	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
@@ -156,5 +161,31 @@ func TestSessionHub_WindowResize(t *testing.T) {
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	if m.Width != 100 || m.Height != 30 {
 		t.Errorf("expected dimensions 100x30, got %dx%d", m.Width, m.Height)
+	}
+}
+
+// TestSummaryCardFullWidth verifies the summary card stretches to the full
+// terminal width (like the Port Forwards box) instead of leaving a gap at
+// the right edge.
+func TestSummaryCardFullWidth(t *testing.T) {
+	host := sshconfig.HostEntry{Alias: "app-server", HostName: "10.0.0.5", User: "ubuntu", Port: 22}
+	for _, width := range []int{80, 120, 160} {
+		m := New(host, nil, width, 30)
+		view := m.View()
+		// The card's top border is the first ╭ line in the view; the action
+		// buttons below also start with ╭ but are intentionally narrower.
+		var cardBorder string
+		for _, l := range strings.Split(view, "\n") {
+			if strings.HasPrefix(l, "╭") {
+				cardBorder = l
+				break
+			}
+		}
+		if cardBorder == "" {
+			t.Fatalf("width %d: card top border not found in view", width)
+		}
+		if w := ansi.StringWidth(cardBorder); w != width {
+			t.Errorf("width %d: card border is %d wide, want full %d", width, w, width)
+		}
 	}
 }

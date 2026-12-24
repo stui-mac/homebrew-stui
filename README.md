@@ -119,7 +119,8 @@ The UI is fully keyboard-driven — a help footer at the bottom of every screen 
 ```
 cmd/stui/            Entry point: flags, logging, signal handling, Bubble Tea bootstrap
 internal/
-  app/               Top-level application model, state machine, and view routing
+  app/               Top-level application model, state machine, view routing, and runtime port-forward actions
+  appstore/          (reserved, currently empty)
   bundle/            Discovery/validation of OpenSSH binaries (bundled or system)
   ssh/
     forward/         Runtime port-forward lifecycle (establish/cancel local -L and remote -R rules)
@@ -155,6 +156,43 @@ tarballs on GitHub Actions, packages RPMs (`x86_64` + `aarch64`) and DEBs
 (`amd64` + `arm64`), attaches everything (with SHA-256 checksums) to the
 GitHub Release, updates the Homebrew formula, and publishes the dnf/yum +
 APT repositories to GitHub Pages.
+
+### Homebrew formula (main distribution channel, fully automatic)
+
+This repository doubles as the Homebrew tap (`homebrew-stui` under
+`stui-mac` → `brew tap stui-mac/stui`). On every tag the release workflow:
+
+1. builds the per-platform tarballs (macOS arm64, Linux amd64/arm64),
+2. computes their SHA-256 checksums,
+3. patches `Formula/stui.rb` — bumping `version` and rewriting each
+   platform's `url` + `sha256` to point at the new release assets,
+4. commits and pushes the updated formula to `main` as `stui vX.Y.Z`.
+
+No manual formula work is needed — once the workflow finishes, existing
+users pick up the new version with `brew upgrade stui`. The macOS binary
+is installed as a prebuilt (ad-hoc signed) bottle-style tarball; the
+`head` build recipe compiles from source with Go if anyone needs it.
+
+### RPM and DEB (GitHub Release + hosted repositories)
+
+The same tag run packages Linux binaries from the release tarballs:
+
+- **RPM** (`x86_64` + `aarch64`, fedora/RHEL family) and **DEB**
+  (`amd64` + `arm64`, debian/ubuntu family) are built natively on GitHub
+  runners and attached to the GitHub Release together with `.sha256`
+  checksums. Both declare their OpenSSH dependency, so
+  `ssh-sk-helper`/FIDO2 support works out of the box.
+- **Repositories**: a `build-pages-site` job assembles a dnf/yum repo
+  (`Packages/` + `repodata/` + ready-made `stui.repo`) and a signed APT
+  repo (`dists/stable/…` + `Release`/`InRelease` + public keyring) and
+  publishes both to GitHub Pages on every release — the install URLs in
+  the Installation section above always serve the latest version.
+
+Requires the one-time setup listed below (Pages source = GitHub Actions,
+the `github-pages` environment allowed to deploy from `v*` tags, and the
+`APT_SIGNING_PRIVATE_KEY` secret for signed APT metadata).
+
+### Local packaging (for testing)
 
 ```sh
 ./scripts/package-release.sh    # builds tarball + sha256 into dist/

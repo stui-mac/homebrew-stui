@@ -23,6 +23,8 @@ const (
 	// ButtonTmux is only reachable and rendered when the remote host
 	// provides tmux (see Model.TmuxSupported); navigation skips it otherwise.
 	ButtonTmux
+	// ButtonForwards opens the Port Forwards tab of the connected host.
+	ButtonForwards
 	ButtonDisconnect
 	ButtonBack
 	ButtonCount
@@ -72,7 +74,7 @@ type Model struct {
 	Height        int
 	StatusMessage string
 	// TmuxSupported reports whether the remote host provides tmux; it gates
-	// the [T] tmux button and hotkey. Updated by the app once the post-connect
+	// the [T] Tmux button and hotkey. Updated by the app once the post-connect
 	// probe finishes.
 	TmuxSupported bool
 }
@@ -187,6 +189,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			m.ActiveButton = ButtonSFTP
 			return m, m.triggerButton(ButtonSFTP)
 
+		case "p", "P":
+			m.ActiveButton = ButtonForwards
+			return m, m.triggerButton(ButtonForwards)
+
 		case "d", "D":
 			m.ActiveButton = ButtonDisconnect
 			return m, m.triggerButton(ButtonDisconnect)
@@ -238,6 +244,13 @@ func (m Model) triggerButton(btn ActionButton) tea.Cmd {
 				Host:       m.Host.Alias,
 				SocketPath: sockPath,
 				Session:    m.Session,
+			}
+		}
+
+	case ButtonForwards:
+		return func() tea.Msg {
+			return OpenForwardsMsg{
+				Host: m.Host.Alias,
 			}
 		}
 
@@ -368,19 +381,21 @@ func (m Model) summaryCard() string {
 	}
 	cardContent.WriteString(fmt.Sprintf("%s %s", labelStyle.Render("Connection State:"), theme.RenderStatusBadge(state)))
 
-	cardWidth := m.Width - 6
+	// Stretch the card to the full terminal width, like the Port Forwards
+	// box: lipgloss's Width sizes the box minus its two border columns (the
+	// padding lives inside the width), so Width-2 makes the finished block
+	// exactly m.Width wide. A MaxWidth equal to that would truncate the
+	// finished block (border included) and chop off the right border, so
+	// long content lines are truncated up front instead: the width budget
+	// less the 2-column horizontal padding on each side.
+	cardWidth := m.Width - 2
 	if cardWidth < 20 {
 		cardWidth = 20
 	}
-	if cardWidth > m.Width-2 && m.Width > 2 {
-		cardWidth = m.Width - 2
+	contentWidth := cardWidth - 4
+	if contentWidth < 1 {
+		contentWidth = 1
 	}
-
-	// Render with Width only: Width sizes the content area and lipgloss adds
-	// border + padding on top. A MaxWidth equal to cardWidth would truncate the
-	// finished block (border included) and chop off the right border, so long
-	// content lines are truncated to the content width up front instead.
-	contentWidth := cardWidth
 	lines := strings.Split(cardContent.String(), "\n")
 	for i, l := range lines {
 		lines[i] = ansi.Truncate(l, contentWidth, "…")
@@ -403,9 +418,10 @@ func (m Model) actionButtonDefs() []actionButtonDef {
 		{ButtonSFTP, "[F] SFTP", theme.ColorBlue},
 	}
 	if m.TmuxSupported {
-		defs = append(defs, actionButtonDef{ButtonTmux, "[T] tmux", theme.ColorYellow})
+		defs = append(defs, actionButtonDef{ButtonTmux, "[T] Tmux", theme.ColorYellow})
 	}
 	return append(defs,
+		actionButtonDef{ButtonForwards, "[P] Forwards", theme.ColorOrange},
 		actionButtonDef{ButtonDisconnect, "[D] Disconnect", theme.ColorRed},
 		actionButtonDef{ButtonBack, "[B] Hosts", theme.ColorMuted},
 	)
@@ -453,9 +469,9 @@ func (m Model) View() string {
 	b.WriteString("\n\n")
 
 	// Instructions / Hints
-	hotkeys := "[S/F/D/B]"
+	hotkeys := "[S/F/P/D/B]"
 	if m.TmuxSupported {
-		hotkeys = "[S/F/T/D/B]"
+		hotkeys = "[S/F/T/P/D/B]"
 	}
 	b.WriteString(lipgloss.NewStyle().Foreground(theme.ColorMuted).MaxWidth(m.Width).Render("Use [Tab/Shift+Tab] or [←/→] to select actions, [Enter] or hotkeys " + hotkeys + " to execute, or click a button."))
 

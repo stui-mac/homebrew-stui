@@ -1,6 +1,8 @@
 package helpfooter
 
 import (
+	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/help"
@@ -69,13 +71,14 @@ type KeyMap struct {
 	ScrollLogs    key.Binding
 
 	// SessionHub
-	OpenShell  key.Binding
-	LaunchSFTP key.Binding
-	OpenTmux   key.Binding
-	Disconnect key.Binding
-	BackToList key.Binding
-	NextAction key.Binding
-	SelectBtn  key.Binding
+	OpenShell    key.Binding
+	LaunchSFTP   key.Binding
+	OpenTmux     key.Binding
+	OpenForwards key.Binding
+	Disconnect   key.Binding
+	BackToList   key.Binding
+	NextAction   key.Binding
+	SelectBtn    key.Binding
 
 	// Shell (embedded terminal)
 	Detach key.Binding
@@ -144,13 +147,14 @@ func DefaultKeyMap() KeyMap {
 		CancelConnect: key.NewBinding(key.WithKeys("esc", "q", "ctrl+c"), key.WithHelp("ctrl+c", "interrupt")),
 		ScrollLogs:    key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "scroll")),
 
-		OpenShell:  key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "shell")),
-		LaunchSFTP: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "sftp")),
-		OpenTmux:   key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "tmux")),
-		Disconnect: key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect")),
-		BackToList: key.NewBinding(key.WithKeys("b", "esc", "q"), key.WithHelp("b/q/esc", "hosts")),
-		NextAction: key.NewBinding(key.WithKeys("tab", "left", "right"), key.WithHelp("tab/←/→", "navigate")),
-		SelectBtn:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")),
+		OpenShell:    key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "shell")),
+		LaunchSFTP:   key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "sftp")),
+		OpenTmux:     key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "tmux")),
+		OpenForwards: key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "forwards")),
+		Disconnect:   key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "disconnect")),
+		BackToList:   key.NewBinding(key.WithKeys("q", "b", "esc"), key.WithHelp("q", "back to host list")),
+		NextAction:   key.NewBinding(key.WithKeys("tab", "left", "right"), key.WithHelp("tab/←/→", "navigate")),
+		SelectBtn:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")),
 
 		Detach: key.NewBinding(key.WithKeys("f12"), key.WithHelp("f12", "detach shell")),
 
@@ -244,6 +248,83 @@ func (m *Model) ToggleShowAll() {
 	m.help.ShowAll = m.showAll
 }
 
+// ---------------------------------------------------------------------------
+// Help footer factory
+// ---------------------------------------------------------------------------
+
+// footerCategory is a positional bucket in the canonical help-footer order.
+// Every screen's binding list passes through orderedHelp before rendering,
+// so bindings always appear in the same section order on every tab:
+//
+//	actions → navigation → back/close → quit → help
+type footerCategory int
+
+const (
+	catAction footerCategory = iota
+	catNav
+	catBack
+	catQuit
+	catHelp
+)
+
+// category classifies a binding into its canonical footer section by
+// identity against the known KeyMap entries. key.Binding is a struct and not
+// comparable with ==, but the factory is always handed the very binding
+// objects held by the KeyMap, so reflect.DeepEqual (which short-circuits on
+// identical pointers) is an exact identity test here. Bindings the KeyMap
+// does not know (display-only hints such as the mouse "drag" binding) are
+// treated as actions and keep their relative position.
+func (k KeyMap) category(b key.Binding) footerCategory {
+	same := func(other key.Binding) bool { return reflect.DeepEqual(other, b) }
+	switch {
+	case same(k.Help):
+		return catHelp
+	case same(k.Quit):
+		return catQuit
+	case same(k.SwitchTab), same(k.NextAction), same(k.ScrollLogs):
+		return catNav
+	case same(k.BackToList), same(k.FwdBack), same(k.FwdFormBack), same(k.SFTPClose), same(k.CancelConnect):
+		return catBack
+	default:
+		return catAction
+	}
+}
+
+// orderedHelp is the help footer factory: it returns the given bindings in
+// the canonical footer order regardless of the order they were supplied in.
+// The sort is stable, so bindings within one category keep their authored
+// relative order (e.g. F5→F10 on the tmux tab).
+func (k KeyMap) orderedHelp(bindings []key.Binding) []key.Binding {
+	out := make([]key.Binding, len(bindings))
+	copy(out, bindings)
+	sort.SliceStable(out, func(i, j int) bool {
+		return k.category(out[i]) < k.category(out[j])
+	})
+	return out
+}
+
+// orderedRows applies orderedHelp to every expanded-help row and orders the
+// rows themselves by the category of their first binding, so expanded help
+// (h toggle) reads in the same section order as the short footer.
+func (k KeyMap) orderedRows(rows [][]key.Binding) [][]key.Binding {
+	out := make([][]key.Binding, 0, len(rows))
+	for _, r := range rows {
+		if len(r) == 0 {
+			continue
+		}
+		out = append(out, k.orderedHelp(r))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return k.category(out[i][0]) < k.category(out[j][0])
+	})
+	return out
+}
+
+// ordered is the Model-level shortcut into the factory.
+func (m Model) ordered(bindings ...key.Binding) []key.Binding {
+	return m.keys.orderedHelp(bindings)
+}
+
 // Update handles messages.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -254,41 +335,45 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 // ShortHelp returns keybindings for current screen state in short mode.
+// The list is assembled here in any convenient order; the footer factory
+// (ordered) normalizes it into the canonical section order so every tab's
+// footer reads consistently: actions → navigation → back/close → quit → help.
 func (m Model) ShortHelp() []key.Binding {
 	switch m.activeState {
 	case ScreenHostList:
-		return []key.Binding{m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
+		return m.ordered(m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit)
 	case ScreenKeyList:
-		return []key.Binding{m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit}
+		return m.ordered(m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit)
 	case ScreenForwards:
 		// No Help/Quit bindings here: on this tab "h" is reserved for text
 		// input and "q" means "back" (list mode) or nothing (form mode) —
 		// esc is the universal way out, quit is ctrl+c.
-		return []key.Binding{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf}
+		return m.ordered(m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf)
 	case ScreenForwardsForm:
 		// Add/edit rule form: only the form bindings apply; no reload (r is
 		// typeable text), no tab switching (tab navigates fields).
-		return []key.Binding{m.keys.FwdToggleK, m.keys.FwdField, m.keys.FwdSave, m.keys.FwdFormBack}
+		return m.ordered(m.keys.FwdToggleK, m.keys.FwdField, m.keys.FwdSave, m.keys.FwdFormBack)
 	case ScreenConnecting:
-		return []key.Binding{m.keys.CancelConnect}
+		return m.ordered(m.keys.CancelConnect)
 	case ScreenSessionHub:
 		bindings := []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP}
 		if m.tmuxSupported {
 			bindings = append(bindings, m.keys.OpenTmux)
 		}
-		return append(bindings, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help)
+		bindings = append(bindings, m.keys.OpenForwards, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help)
+		return m.ordered(bindings...)
 	case ScreenSFTP:
-		return []key.Binding{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPQueue, m.keys.SFTPClose}
+		return m.ordered(m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPQueue, m.keys.SFTPClose)
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
-		return []key.Binding{m.keys.Detach, mouseHelpBinding()}
+		return m.ordered(m.keys.Detach, mouseHelpBinding())
 	case ScreenTmux:
 		// Same forwarding caveat as ScreenShell; F5-F10 and F12 are
 		// intercepted by the app before bytes reach the PTY.
-		return []key.Binding{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose, m.keys.Detach, mouseHelpBinding()}
+		return m.ordered(m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose, m.keys.Detach, mouseHelpBinding())
 	default:
-		return []key.Binding{m.keys.Help, m.keys.Quit}
+		return m.ordered(m.keys.Help, m.keys.Quit)
 	}
 }
 
@@ -365,59 +450,63 @@ func (m Model) Height() int {
 }
 
 // FullHelp returns keybindings for current screen state in expanded mode.
+// Like ShortHelp, every row passes through the footer factory: bindings
+// inside a row are normalized into the canonical section order and the rows
+// themselves are ordered by their leading section (actions first, then
+// navigation, back/close, quit, help).
 func (m Model) FullHelp() [][]key.Binding {
 	switch m.activeState {
 	case ScreenHostList:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Up, m.keys.Down, m.keys.Connect, m.keys.SwitchTab},
 			{m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost},
 			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
-		}
+		})
 	case ScreenKeyList:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Up, m.keys.Down, m.keys.SwitchTab},
 			{m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey},
 			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
-		}
+		})
 	case ScreenForwards:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle},
 			{m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf},
-		}
+		})
 	case ScreenForwardsForm:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.FwdToggleK, m.keys.FwdField, m.keys.FwdSave, m.keys.FwdFormBack},
-		}
+		})
 	case ScreenConnecting:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.CancelConnect},
-		}
+		})
 	case ScreenSessionHub:
 		row := []key.Binding{m.keys.OpenShell, m.keys.LaunchSFTP}
 		if m.tmuxSupported {
 			row = append(row, m.keys.OpenTmux)
 		}
-		row = append(row, m.keys.Disconnect)
-		return [][]key.Binding{
+		row = append(row, m.keys.OpenForwards, m.keys.Disconnect)
+		return m.keys.orderedRows([][]key.Binding{
 			row,
 			{m.keys.BackToList, m.keys.NextAction, m.keys.SelectBtn, m.keys.Help},
-		}
+		})
 	case ScreenSFTP:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh},
 			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPQueue, m.keys.SFTPClose},
-		}
+		})
 	case ScreenShell:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Detach},
-		}
+		})
 	case ScreenTmux:
-		return [][]key.Binding{
+		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.TmuxMenu, m.keys.TmuxRename, m.keys.TmuxPrev, m.keys.TmuxNew, m.keys.TmuxNext, m.keys.TmuxClose},
 			{m.keys.Detach},
-		}
+		})
 	default:
-		return [][]key.Binding{{m.keys.Quit}}
+		return m.keys.orderedRows([][]key.Binding{{m.keys.Quit}})
 	}
 }
 
