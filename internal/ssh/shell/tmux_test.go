@@ -57,16 +57,19 @@ func TestQuoteRemoteArg(t *testing.T) {
 }
 
 // TestTmuxUxWheelRouting guards the root-table wheel bindings: the
-// alternate-screen check must be a quoted format string (the remote shell
-// would otherwise eat '#' as a comment) and the passthrough/copy-mode
-// commands must survive as single tmux arguments.
+// alternate-screen and mouse-mode checks must be quoted format strings (the
+// remote shell would otherwise eat '#' as a comment) and the
+// passthrough/cursor-key/copy-mode commands must survive as single tmux arguments.
 func TestTmuxUxWheelRouting(t *testing.T) {
 	args := TmuxUxSetupArgs()
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"'#{alternate_on}'",
-		"'send-keys -M'",
+		"#{mouse_any_flag}",
+		"send-keys -M",
 		"'select-pane -t =; copy-mode -e; send-keys -M'",
+		"send-keys -t = -N 3 Up",
+		"send-keys -t = -N 3 Down",
 		"WheelUpPane",
 		"WheelDownPane",
 	} {
@@ -75,8 +78,8 @@ func TestTmuxUxWheelRouting(t *testing.T) {
 		}
 	}
 	// The unquoted '#' must never reach the remote shell.
-	if strings.Contains(joined, "#{alternate_on}") && !strings.Contains(joined, "'#{alternate_on}'") {
-		t.Errorf("#{alternate_on} is not quoted: %s", joined)
+	if strings.Contains(joined, " #{alternate_on}") || strings.Contains(joined, " #{mouse_any_flag}") {
+		t.Errorf("format expansion is not quoted: %s", joined)
 	}
 }
 

@@ -1,6 +1,7 @@
 package shellrunner
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
@@ -1129,6 +1130,22 @@ func ctrlByte(r rune) (byte, bool) {
 // use three lines per notch; trackpads emit many small events, which then
 // scrolls smoothly line by line.
 const WheelScrollLines = 3
+
+// AltScreenWheelSeq returns the cursor key sequence used for alternate-screen
+// scrolling (the xterm alternate-scroll mode). When an alternate-screen app
+// (vim, nano, htop, less, ...) runs on the terminal, wheel/touchpad scroll
+// notches are translated into up or down cursor key presses so the application
+// scrolls its view.
+func AltScreenWheelSeq(up bool, lines int) []byte {
+	if lines <= 0 {
+		return nil
+	}
+	seq := "\x1b[B" // cursor down
+	if up {
+		seq = "\x1b[A" // cursor up
+	}
+	return bytes.Repeat([]byte(seq), lines)
+}
 
 // SGRWheelSeq returns an SGR (1006) mouse wheel sequence — button 64 is
 // wheel-up, 65 wheel-down — with 1-based cell coordinates. tmux parses these

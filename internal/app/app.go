@@ -370,7 +370,9 @@ func (m *AppModel) activeEmbeddedShell() (sess *ServerSession, sh *shellrunner.E
 // terminal:
 //
 //   - wheel/trackpad scrolling: on the shell tab the app scrolls its own
-//     scrollback viewport (EmbeddedTerminal.ScrollUp/ScrollDown); on the tmux
+//     scrollback viewport (EmbeddedTerminal.ScrollUp/ScrollDown) or, when a
+//     full-screen app owns the alternate screen (vim, nano, htop, ...),
+//     forwards cursor key sequences (xterm alternate-scroll mode); on the tmux
 //     tab the wheel event is forwarded to the PTY as an SGR mouse sequence,
 //     which tmux handles natively (scrolling pane history through copy-mode,
 //     entering and leaving it automatically at the edges),
@@ -416,7 +418,16 @@ func (m *AppModel) handleTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			sh.WriteInput(shellrunner.SGRWheelSeq(up, x, y))
 			return m, m.listenShellCmd(sh)
 		}
-		// Plain shell: scroll the embedded terminal's scrollback viewport.
+		if sh.AltScreenActive() {
+			// A full-screen app (vim, nano, htop, less, ...) owns the
+			// alternate screen: forward the wheel as cursor keys (xterm
+			// alternate-scroll mode) so the application scrolls its content
+			// rather than dropping the event.
+			sh.WriteInput(shellrunner.AltScreenWheelSeq(up, shellrunner.WheelScrollLines))
+			return m, m.listenShellCmd(sh)
+		}
+		// Plain shell on main screen: scroll the embedded terminal's
+		// scrollback viewport.
 		if up {
 			sh.ScrollUp(shellrunner.WheelScrollLines)
 		} else {

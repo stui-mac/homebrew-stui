@@ -55,10 +55,11 @@ func TmuxListSessionsArgs() []string {
 //     drag always copies (and cancels) the selection,
 //   - explicit root-table WheelUpPane/WheelDownPane bindings that route
 //     wheel events by pane state: a full-screen app on the alternate screen
-//     (vim, nano, htop, ...) receives the wheel itself instead of tmux
-//     entering copy-mode over its UI, while any other pane scrolls tmux's
-//     history as usual. tmux versions and user configs disagree on this
-//     routing, so stui binds it deterministically.
+//     (vim, nano, htop, ...) receives the wheel as mouse events if it has
+//     mouse reporting enabled or as cursor keys (xterm alternate-scroll mode)
+//     if not, while any other pane scrolls tmux's history as usual. tmux
+//     versions and user configs disagree on this routing, so stui binds it
+//     deterministically.
 func TmuxUxSetupArgs() []string {
 	return append([]string{"tmux"}, tmuxUxOptions()...)
 }
@@ -89,18 +90,21 @@ func tmuxUxOptions() []string {
 		"set", "-g", "history-limit", "10000", sep,
 		"bind", "-T", "copy-mode", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel", sep,
 		"bind", "-T", "copy-mode-vi", "MouseDragEnd1Pane", "send", "-X", "copy-selection-and-cancel", sep,
-		// Wheel routing by pane state (the canonical tmux recipe): on a pane
-		// running an alternate-screen app (#{alternate_on}) the wheel is
-		// passed through to the program — which ignores it unless it handles
-		// mouse input itself — instead of tmux entering copy-mode over the
-		// app's UI. Everywhere else wheel-up enters copy-mode and scrolls
-		// the pane history; wheel-down passes through (copy-mode's own
-		// table handles scrolling and the auto-exit at the bottom).
+		// Wheel routing by pane state: on a pane running an alternate-screen app
+		// (#{alternate_on}), wheel events are passed through as mouse events if
+		// the application enabled mouse reporting (#{mouse_any_flag}) or as Up/Down
+		// cursor keys (xterm alternate-scroll mode) so vim, nano, htop, less, ...
+		// scroll properly. Everywhere else wheel-up enters copy-mode and scrolls
+		// the pane history; wheel-down passes through (copy-mode's own table
+		// handles scrolling and the auto-exit at the bottom).
 		"bind", "-T", "root", "WheelUpPane",
 		"if-shell", "-F", quoteRemoteArg("#{alternate_on}"),
-		quoteRemoteArg("send-keys -M"),
+		quoteRemoteArg("if-shell -F \"#{mouse_any_flag}\" \"send-keys -M\" \"send-keys -t = -N 3 Up\""),
 		quoteRemoteArg("select-pane -t =; copy-mode -e; send-keys -M"), sep,
-		"bind", "-T", "root", "WheelDownPane", quoteRemoteArg("send-keys -M"),
+		"bind", "-T", "root", "WheelDownPane",
+		"if-shell", "-F", quoteRemoteArg("#{alternate_on}"),
+		quoteRemoteArg("if-shell -F \"#{mouse_any_flag}\" \"send-keys -M\" \"send-keys -t = -N 3 Down\""),
+		quoteRemoteArg("send-keys -M"),
 	}
 }
 

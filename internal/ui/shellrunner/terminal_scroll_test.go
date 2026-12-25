@@ -358,3 +358,18 @@ func TestSelectionSpansScrollback(t *testing.T) {
 		}
 	}
 }
+
+func TestAltScreenWheelSeq(t *testing.T) {
+	if got := AltScreenWheelSeq(true, 3); string(got) != "\x1b[A\x1b[A\x1b[A" {
+		t.Fatalf("unexpected wheel-up sequence: %q", got)
+	}
+	if got := AltScreenWheelSeq(false, 3); string(got) != "\x1b[B\x1b[B\x1b[B" {
+		t.Fatalf("unexpected wheel-down sequence: %q", got)
+	}
+	if got := AltScreenWheelSeq(true, 0); got != nil {
+		t.Fatalf("expected nil for 0 lines, got %q", got)
+	}
+	if got := AltScreenWheelSeq(false, -1); got != nil {
+		t.Fatalf("expected nil for negative lines, got %q", got)
+	}
+}
