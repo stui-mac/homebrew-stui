@@ -1,7 +1,7 @@
 class Stui < Formula
   desc "Terminal SSH/SFTP client with FIDO2/YubiKey support"
   homepage "https://github.com/noel/stui"
-  version "0.5.1"
+  version "0.5.2"
   license "Apache-2.0"
 
   head "https://github.com/noel/stui.git", branch: "main"
@@ -11,19 +11,19 @@ class Stui < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.1/stui-v0.5.1-darwin-arm64.tar.gz"
-      sha256 "f9d5ee890a83a30f812d934baf928afe2e28b829fa712a4448f1a918f924eade"
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.2/stui-v0.5.2-darwin-arm64.tar.gz"
+      sha256 "ac57b84ff56192bd9d307559a6175ca0a4cb0f3bca3f92bafe6383df8d465e0b"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.1/stui-v0.5.1-linux-amd64.tar.gz"
-      sha256 "8a4635bcb875fcdbeff71649819816572e8f46986193ea1fa36027b1ee25b161"
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.2/stui-v0.5.2-linux-amd64.tar.gz"
+      sha256 "5b008ac30564f62fabf27282e500e083975cb176bc248be83e8901913b796406"
     end
     on_arm do
-      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.1/stui-v0.5.1-linux-arm64.tar.gz"
-      sha256 "08b144e9ce8901729614de66ed1a1a29c373e5bf5c4f75bc27b7ee4b884384ce"
+      url "https://github.com/stui-mac/homebrew-stui/releases/download/v0.5.2/stui-v0.5.2-linux-arm64.tar.gz"
+      sha256 "2354857dfd29668237d6c6d3b3f839ce4192220b1f93e15974c7a49635e27f30"
     end
   end
 
