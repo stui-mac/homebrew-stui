@@ -63,6 +63,7 @@ type KeyMap struct {
 	FwdDelete  key.Binding
 	FwdOnLogin key.Binding
 	FwdToggle  key.Binding
+	FwdCopy    key.Binding
 	FwdBack    key.Binding
 
 	// Port Forwards add/edit form
@@ -143,6 +144,7 @@ func DefaultKeyMap() KeyMap {
 		FwdDelete:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete rule")),
 		FwdOnLogin: key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "on-login")),
 		FwdToggle:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "establish/cancel")),
+		FwdCopy:    key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy proxy (dynamic)")),
 		FwdBack:    key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
 
 		FwdField:    key.NewBinding(key.WithKeys("tab", "up", "down"), key.WithHelp("tab/↑/↓", "field")),
@@ -354,7 +356,7 @@ func (m Model) ShortHelp() []key.Binding {
 		// No Help/Quit bindings here: on this tab "h" is reserved for text
 		// input and "q" means "back" (list mode) or nothing (form mode) —
 		// esc is the universal way out, quit is ctrl+c.
-		return m.ordered(m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf)
+		return m.ordered(m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdCopy, m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf)
 	case ScreenForwardsForm:
 		// Add/edit rule form: only the form bindings apply; no reload (r is
 		// typeable text), no tab switching (tab navigates fields).
@@ -476,7 +478,7 @@ func (m Model) FullHelp() [][]key.Binding {
 		})
 	case ScreenForwards:
 		return m.keys.orderedRows([][]key.Binding{
-			{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle},
+			{m.keys.FwdAdd, m.keys.FwdEdit, m.keys.FwdDelete, m.keys.FwdOnLogin, m.keys.FwdToggle, m.keys.FwdCopy},
 			{m.keys.FwdBack, m.keys.SwitchTab, m.keys.ReloadConf},
 		})
 	case ScreenForwardsForm:

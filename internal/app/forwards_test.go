@@ -1,12 +1,14 @@
 package app
 
 import (
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"stui/internal/ssh/master"
 	"stui/internal/sshconfig"
+	"stui/internal/ui/forwardview"
 	"stui/internal/ui/hostlist"
 )
 
@@ -123,5 +125,104 @@ func TestSyncForwardsKeepsOnLoginRule(t *testing.T) {
 	cmds := app.syncForwardsCmds(sess, []sshconfig.ForwardRule{rule})
 	if len(cmds) != 0 {
 		t.Fatalf("expected no reconcile commands for an untouched on-login rule, got %d", len(cmds))
+	}
+}
+
+// TestSyncForwardsCancelsDeletedDynamicRule covers the dynamic (-D) kind: an
+// active dynamic rule removed from the config is cancelled through the same
+// reconcile path (Disable kills the helper process).
+func TestSyncForwardsCancelsDeletedDynamicRule(t *testing.T) {
+	cfgPath := createTestSSHConfig(t)
+	app := New(AppConfig{ConfigPath: cfgPath})
+	defer func() { _ = app.Shutdown() }()
+
+	rule := sshconfig.ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080}
+	sess := &ServerSession{
+		Host: sshconfig.HostEntry{Alias: "prod-server"},
+		ActiveForwards: map[string]sshconfig.ForwardRule{
+			rule.Key(): rule,
+		},
+	}
+
+	cmds := app.syncForwardsCmds(sess, nil)
+	var cancelled bool
+	for _, cmd := range cmds {
+		if cmd == nil {
+			continue
+		}
+		if done, ok := cmd().(ForwardDoneMsg); ok && !done.Enable && done.Rule.Key() == rule.Key() {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatalf("no cancellation scheduled for deleted dynamic forward %s", rule.Key())
+	}
+}
+
+// TestDynamicForwardPersistsRoundTrip verifies a dynamic rule survives a
+// save/reload cycle through ~/.ssh/config without corrupting other directives.
+func TestDynamicForwardPersistsRoundTrip(t *testing.T) {
+	cfgPath := createTestSSHConfigWithForwards(t)
+
+	entry := sshconfig.HostEntry{
+		Alias:    "prod-server",
+		HostName: "192.168.1.100",
+		User:     "admin",
+		Port:     2222,
+		Forwards: []sshconfig.ForwardRule{
+			{Remote: true, ListenPort: 9090, TargetHost: "localhost", TargetPort: 22},
+			{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080},
+		},
+	}
+	saved, err := sshconfig.SaveHostEntry(cfgPath, entry, "prod-server")
+	if err != nil {
+		t.Fatalf("SaveHostEntry: %v", err)
+	}
+	if len(saved.Forwards) != 2 {
+		t.Fatalf("saved %d forwards, want 2", len(saved.Forwards))
+	}
+
+	cfg, err := sshconfig.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	host, err := sshconfig.FindHost(cfg, "prod-server")
+	if err != nil {
+		t.Fatalf("FindHost: %v", err)
+	}
+	if len(host.Forwards) != 2 {
+		t.Fatalf("reloaded %d forwards, want 2", len(host.Forwards))
+	}
+	var dyn *sshconfig.ForwardRule
+	for i := range host.Forwards {
+		if host.Forwards[i].Dynamic {
+			dyn = &host.Forwards[i]
+		}
+	}
+	if dyn == nil {
+		t.Fatal("dynamic rule lost in round trip")
+	}
+	if dyn.ListenPort != 1080 || dyn.ListenHost != "127.0.0.1" || dyn.OnLogin {
+		t.Fatalf("unexpected reloaded dynamic rule: %+v", *dyn)
+	}
+	// The remote rule must survive untouched alongside it.
+	if host.Forwards[0] != entry.Forwards[0] {
+		t.Fatalf("remote rule corrupted: %+v", host.Forwards[0])
+	}
+}
+
+// TestHandleCopyProxyMsgToasts verifies the clipboard-copy action produces a
+// success toast (the copy itself goes through the system clipboard/OSC 52).
+func TestHandleCopyProxyMsgToasts(t *testing.T) {
+	app := New(AppConfig{ConfigPath: createTestSSHConfig(t)})
+	defer func() { _ = app.Shutdown() }()
+
+	msg := forwardview.CopyProxyMsg{
+		Host: "prod-server",
+		Rule: sshconfig.ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080},
+	}
+	_, _ = app.Update(msg)
+	if !strings.Contains(app.ToastMessage, "socks5h://127.0.0.1:1080") {
+		t.Fatalf("toast missing proxy snippet: %q", app.ToastMessage)
 	}
 }

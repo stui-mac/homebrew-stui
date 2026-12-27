@@ -9,6 +9,7 @@ import (
 
 	"stui/internal/sshconfig"
 	"stui/internal/ui/forwardview"
+	"stui/internal/ui/shellrunner"
 )
 
 // ---------------------------------------------------------------------------
@@ -126,6 +127,21 @@ func (m *AppModel) forwardActionCmd(host string, rule sshconfig.ForwardRule, ena
 		}
 		return ForwardDoneMsg{Host: host, Rule: rule, Enable: enable, Err: err}
 	}
+}
+
+// handleCopyProxyMsg copies the SOCKS proxy usage snippet of a dynamic rule
+// to the clipboard: `export HTTPS_PROXY=socks5h://host:port`. socks5h makes
+// DNS resolve through the proxy too, which is the point of the tunnel.
+func (m *AppModel) handleCopyProxyMsg(msg forwardview.CopyProxyMsg) []tea.Cmd {
+	host := msg.Rule.ListenHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	text := fmt.Sprintf("export HTTPS_PROXY=socks5h://%s:%d", host, msg.Rule.ListenPort)
+	if err := shellrunner.CopyTextToClipboard(text); err != nil {
+		return []tea.Cmd{m.setToast(fmt.Sprintf("Failed to copy proxy usage: %v", err), true, 4*time.Second)}
+	}
+	return []tea.Cmd{m.setToast("✓ Copied: "+text, false, 3*time.Second)}
 }
 
 // handleToggleForwardMsg runs the view's establish/cancel request against the

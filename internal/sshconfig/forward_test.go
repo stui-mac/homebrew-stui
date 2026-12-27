@@ -183,3 +183,131 @@ func TestSaveHostEntryRejectsInvalidForward(t *testing.T) {
 		t.Fatal("expected error saving invalid forward rule")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic (-D SOCKS) forwarding rules
+// ---------------------------------------------------------------------------
+
+func TestParseForwardDirectiveDynamic(t *testing.T) {
+	got, err := ParseForwardDirective("dynamic manual 1080")
+	if err != nil {
+		t.Fatalf("ParseForwardDirective(dynamic manual 1080) error: %v", err)
+	}
+	want := ForwardRule{Dynamic: true, ListenPort: 1080}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+
+	got, err = ParseForwardDirective("dynamic manual 127.0.0.1:1081")
+	if err != nil {
+		t.Fatalf("ParseForwardDirective(bind host) error: %v", err)
+	}
+	want = ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1081}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestParseForwardDirectiveDynamicErrors(t *testing.T) {
+	for _, bad := range []string{
+		"dynamic auto 1080",             // on-login not supported in v1
+		"dynamic manual 1080 host:1080", // no target fields allowed
+		"dynamic manual",                // missing listen port
+		"dynamic manual 0",              // port out of range
+		"dynamic manual 0.0.0.0:1080",   // non-loopback bind refused
+		"dynamic manual 10.0.0.1:1080",  // non-loopback bind refused
+		"dynamic weird 1080",            // unknown mode
+	} {
+		if _, err := ParseForwardDirective(bad); err == nil {
+			t.Errorf("ParseForwardDirective(%q) expected error", bad)
+		}
+	}
+}
+
+func TestParseForwardDirectiveUnknownKindClear(t *testing.T) {
+	_, err := ParseForwardDirective("socks5 auto 1080 host:80")
+	if err == nil || !strings.Contains(err.Error(), "local, remote or dynamic") {
+		t.Fatalf("unknown kind error not clear: %v", err)
+	}
+}
+
+func TestForwardRuleDynamicRoundTrip(t *testing.T) {
+	rules := []ForwardRule{
+		{Dynamic: true, ListenPort: 1080},
+		{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1081},
+	}
+	for _, want := range rules {
+		value, err := want.DirectiveValue()
+		if err != nil {
+			t.Fatalf("DirectiveValue() error: %v", err)
+		}
+		got, err := ParseForwardDirective(value)
+		if err != nil {
+			t.Fatalf("ParseForwardDirective(%q) error: %v", value, err)
+		}
+		if got != want {
+			t.Errorf("round trip of %+v via %q got %+v", want, value, got)
+		}
+	}
+	if v, _ := (ForwardRule{Dynamic: true, ListenPort: 1080}).DirectiveValue(); v != "dynamic manual 1080" {
+		t.Errorf("directive value = %q", v)
+	}
+}
+
+func TestForwardRuleDynamicValidate(t *testing.T) {
+	valid := []ForwardRule{
+		{Dynamic: true, ListenPort: 1080},
+		{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080},
+		{Dynamic: true, ListenHost: "::1", ListenPort: 1080},
+		{Dynamic: true, ListenHost: "localhost", ListenPort: 1080},
+	}
+	for _, r := range valid {
+		if err := r.Validate(); err != nil {
+			t.Errorf("Validate(%+v) unexpected error: %v", r, err)
+		}
+	}
+
+	invalid := []ForwardRule{
+		{Dynamic: true, ListenPort: 0},                           // missing port
+		{Dynamic: true, ListenPort: 1080, TargetHost: "h"},       // target forbidden
+		{Dynamic: true, ListenPort: 1080, TargetPort: 80},        // target port forbidden
+		{Dynamic: true, ListenPort: 1080, OnLogin: true},         // on-login rejected
+		{Dynamic: true, ListenHost: "0.0.0.0", ListenPort: 1080}, // non-loopback
+		{Dynamic: true, ListenHost: "10.0.0.5", ListenPort: 1080},
+	}
+	for _, r := range invalid {
+		if err := r.Validate(); err == nil {
+			t.Errorf("Validate(%+v) expected error", r)
+		}
+	}
+}
+
+func TestForwardRuleDynamicFlagSpecKeyString(t *testing.T) {
+	r := ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080}
+	if r.Flag() != "-D" {
+		t.Errorf("Flag() = %q, want -D", r.Flag())
+	}
+	if r.Spec() != "127.0.0.1:1080" {
+		t.Errorf("Spec() = %q", r.Spec())
+	}
+	if r.Key() != "-D 127.0.0.1:1080" {
+		t.Errorf("Key() = %q", r.Key())
+	}
+	if s := r.String(); !strings.Contains(s, "dynamic") || !strings.Contains(s, "1080") {
+		t.Errorf("String() = %q", s)
+	}
+	// A dynamic rule key must not collide with an -L rule on the same port.
+	l := ForwardRule{ListenPort: 1080, TargetHost: "localhost", TargetPort: 80}
+	if r.Key() == l.Key() {
+		t.Error("dynamic and local rule keys collide")
+	}
+}
+
+func TestForwardRuleArgsSkipsDynamicOnLogin(t *testing.T) {
+	// Dynamic on-login rules fail Validate, so Args must never emit -D for
+	// them; manual dynamic rules are runtime-managed and also skipped.
+	r := ForwardRule{Dynamic: true, ListenPort: 1080}
+	if args := Args([]ForwardRule{r}); len(args) != 0 {
+		t.Errorf("Args() = %v, want empty (dynamic is manual/runtime)", args)
+	}
+}

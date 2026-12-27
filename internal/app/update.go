@@ -83,6 +83,9 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case forwardview.ToggleMsg:
 		cmds = append(cmds, m.handleToggleForwardMsg(msg)...)
 
+	case forwardview.CopyProxyMsg:
+		cmds = append(cmds, m.handleCopyProxyMsg(msg)...)
+
 	case ForwardDoneMsg:
 		cmds = append(cmds, m.handleForwardDoneMsg(msg)...)
 
@@ -384,6 +387,10 @@ func (m *AppModel) handleMasterStateMsg(msg MasterStateMsg) []tea.Cmd {
 		}
 	} else if msg.Update.State == master.StateLost || msg.Update.State == master.StateDisconnected {
 		m.HostList.SetHostState(hostAlias, sshconfig.StateDisconnected)
+		// Dynamic forwards live in muxed helper ssh clients owned by the
+		// master: kill any leftovers so no tunnel process survives the
+		// disconnect.
+		m.ForwardMgr.KillHelpers(hostAlias)
 		if sess, ok := m.Sessions[hostAlias]; ok && sess != nil {
 			if sess.SFTPClient != nil {
 				_ = sess.SFTPClient.Close()

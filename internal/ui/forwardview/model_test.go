@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"stui/internal/sshconfig"
 )
@@ -211,5 +212,154 @@ func TestToggleActiveDotIsOptimistic(t *testing.T) {
 	toggle, ok = cmd().(ToggleMsg)
 	if !ok || toggle.Enable {
 		t.Fatalf("unexpected toggle message: %T %+v", cmd(), toggle)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic (SOCKS) rules
+// ---------------------------------------------------------------------------
+
+func TestDynamicRuleRendersInList(t *testing.T) {
+	rule := sshconfig.ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080}
+	m := newTestModel(rule)
+	v := m.View()
+	if !strings.Contains(v, "[D]") {
+		t.Errorf("list missing [D] type marker:\n%s", v)
+	}
+	if !strings.Contains(v, "any") {
+		t.Errorf("list missing 'any' target for dynamic rule:\n%s", v)
+	}
+	if !strings.Contains(v, "1080") {
+		t.Errorf("list missing listen port:\n%s", v)
+	}
+}
+
+func TestDynamicFormHidesTargetAndOnLogin(t *testing.T) {
+	m := newTestModel()
+	m, _ = m.Update(key("a")) // open add form, direction=local
+	// Cycle local -> remote -> dynamic.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.form[fieldType] != "dynamic" {
+		t.Fatalf("expected dynamic type, got %q", m.form[fieldType])
+	}
+	v := m.View()
+	if strings.Contains(v, "Target:") {
+		t.Errorf("dynamic form must hide the Target field:\n%s", v)
+	}
+	if strings.Contains(v, "On login:") {
+		t.Errorf("dynamic form must hide the On login field:\n%s", v)
+	}
+	if !strings.Contains(v, "unauthenticated") {
+		t.Errorf("dynamic form missing security hint:\n%s", v)
+	}
+}
+
+func TestDynamicFormDefaultsPort1080(t *testing.T) {
+	m := newTestModel()
+	m, _ = m.Update(key("a"))
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	// Leave Listen empty: the dynamic form defaults to 1080 on loopback.
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected save command, err=%q", m.err)
+	}
+	saved, ok := cmd().(SavedMsg)
+	if !ok {
+		t.Fatalf("got %T, want SavedMsg", cmd())
+	}
+	r := saved.Host.Forwards[0]
+	if !r.Dynamic || r.ListenPort != 1080 || r.ListenHost != "127.0.0.1" {
+		t.Fatalf("unexpected dynamic rule: %+v", r)
+	}
+	if r.OnLogin {
+		t.Fatal("dynamic rule must not be on-login")
+	}
+}
+
+func TestDynamicFormRejectsNonLoopbackBind(t *testing.T) {
+	m := newTestModel()
+	m, _ = m.Update(key("a"))
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // -> Listen
+	for _, r := range "0.0.0.0:1080" {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatal("expected no save for non-loopback bind")
+	}
+	if !strings.Contains(m.err, "loopback") {
+		t.Fatalf("expected loopback error, got %q", m.err)
+	}
+}
+
+func TestCopyProxyEmitsCopyProxyMsg(t *testing.T) {
+	rule := sshconfig.ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080}
+	m := newTestModel(rule)
+	_, cmd := m.Update(key("c"))
+	if cmd == nil {
+		t.Fatal("expected command on 'c' for dynamic rule")
+	}
+	msg, ok := cmd().(CopyProxyMsg)
+	if !ok {
+		t.Fatalf("got %T, want CopyProxyMsg", cmd())
+	}
+	if msg.Rule.ListenPort != 1080 || msg.Host != "testhost" {
+		t.Fatalf("unexpected CopyProxyMsg: %+v", msg)
+	}
+}
+
+func TestCopyProxyIgnoredForLocalRule(t *testing.T) {
+	rule := sshconfig.ForwardRule{ListenPort: 8080, TargetHost: "localhost", TargetPort: 80}
+	m := newTestModel(rule)
+	_, cmd := m.Update(key("c"))
+	if cmd != nil {
+		t.Fatal("'c' on a local rule must be a no-op")
+	}
+}
+
+func TestDynamicRuleEditRoundTrip(t *testing.T) {
+	rule := sshconfig.ForwardRule{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1081}
+	m := newTestModel(rule)
+	m, _ = m.Update(key("e")) // edit selected
+	if m.form[fieldType] != "dynamic" {
+		t.Fatalf("edit form type = %q, want dynamic", m.form[fieldType])
+	}
+	if m.form[fieldListen] != "127.0.0.1:1081" {
+		t.Fatalf("edit form listen = %q", m.form[fieldListen])
+	}
+	// Saving unchanged must keep the rule dynamic and not invent a target.
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected save, err=%q", m.err)
+	}
+	saved := cmd().(SavedMsg)
+	r := saved.Host.Forwards[0]
+	if r != rule {
+		t.Fatalf("round trip changed rule: %+v", r)
+	}
+}
+
+func TestRenderWidthCheck(t *testing.T) {
+	host := sshconfig.HostEntry{Alias: "testhost", Forwards: []sshconfig.ForwardRule{
+		{Dynamic: true, ListenHost: "127.0.0.1", ListenPort: 1080},
+	}}
+	m := New(host, true, nil, 120, 24)
+	v := m.View()
+	for _, line := range strings.Split(v, "\n") {
+		if w := lipgloss.Width(line); w != 120 {
+			t.Errorf("line width %d != 120: %q", w, line)
+		}
+	}
+
+	// Also with the form open.
+	m2, _ := m.Update(key("a"))
+	for _, line := range strings.Split(m2.View(), "\n") {
+		if w := lipgloss.Width(line); w != 120 {
+			t.Errorf("form line width %d != 120: %q", w, line)
+		}
 	}
 }

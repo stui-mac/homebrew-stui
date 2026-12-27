@@ -250,6 +250,15 @@ func (m Model) updateList(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 				return ToggleMsg{Host: host, Rule: r, Enable: enable}
 			}
 		}
+
+	case "c":
+		// Copy the SOCKS proxy usage snippet of a selected dynamic rule.
+		if len(m.rules) > 0 && m.rules[m.cursor].Dynamic {
+			r := m.rules[m.cursor]
+			return m, func() tea.Msg {
+				return CopyProxyMsg{Host: m.host.Alias, Rule: r}
+			}
+		}
 	}
 	return m, nil
 }
@@ -261,7 +270,10 @@ func (m *Model) startForm(idx int) {
 	m.form = [fieldCount]string{"local", "", "", "no"}
 	if idx >= 0 && idx < len(m.rules) {
 		r := m.rules[idx]
-		if r.Remote {
+		switch {
+		case r.Dynamic:
+			m.form[fieldType] = "dynamic"
+		case r.Remote:
 			m.form[fieldType] = "remote"
 		}
 		listen := strconv.Itoa(r.ListenPort)
@@ -269,7 +281,9 @@ func (m *Model) startForm(idx int) {
 			listen = r.ListenHost + ":" + listen
 		}
 		m.form[fieldListen] = listen
-		m.form[fieldTarget] = fmt.Sprintf("%s:%d", r.TargetHost, r.TargetPort)
+		if !r.Dynamic {
+			m.form[fieldTarget] = fmt.Sprintf("%s:%d", r.TargetHost, r.TargetPort)
+		}
 		if r.OnLogin {
 			m.form[fieldOnLogin] = "yes"
 		} else {
@@ -277,6 +291,44 @@ func (m *Model) startForm(idx int) {
 		}
 	}
 	m.mode = modeForm
+}
+
+// isDynamicForm reports whether the form currently edits a dynamic (SOCKS)
+// rule. Dynamic rules hide the target and on-login fields.
+func (m Model) isDynamicForm() bool { return m.form[fieldType] == "dynamic" }
+
+// visibleFields lists the form fields shown for the current rule type, in
+// tab order. Dynamic rules have no target and cannot be on-login.
+func (m Model) visibleFields() []formField {
+	if m.isDynamicForm() {
+		return []formField{fieldType, fieldListen}
+	}
+	return []formField{fieldType, fieldListen, fieldTarget, fieldOnLogin}
+}
+
+// moveFocus steps the form focus by dir (±1) through the visible fields.
+func (m *Model) moveFocus(dir int) {
+	fields := m.visibleFields()
+	if len(fields) == 0 {
+		return
+	}
+	for i, f := range fields {
+		if f == m.formFocus {
+			m.formFocus = fields[(i+dir+len(fields))%len(fields)]
+			return
+		}
+	}
+	m.formFocus = fields[0]
+}
+
+// focusVisible reports whether the focused field is currently shown.
+func (m Model) focusVisible() bool {
+	for _, f := range m.visibleFields() {
+		if f == m.formFocus {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Model) updateForm(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
@@ -287,10 +339,18 @@ func (m Model) updateForm(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 	case fieldType:
 		switch s {
 		case "left", "right", " ":
-			if m.form[fieldType] == "local" {
+			switch m.form[fieldType] {
+			case "local":
 				m.form[fieldType] = "remote"
-			} else {
+			case "remote":
+				m.form[fieldType] = "dynamic"
+			default:
 				m.form[fieldType] = "local"
+			}
+			// The type change may hide the focused field (dynamic rules have
+			// no target / on-login); fall back to the direction field.
+			if !m.focusVisible() {
+				m.formFocus = fieldType
 			}
 			return m, nil
 		}
@@ -317,11 +377,11 @@ func (m Model) updateForm(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 		return m, nil
 
 	case "tab", "down":
-		m.formFocus = (m.formFocus + 1) % fieldCount
+		m.moveFocus(1)
 		return m, nil
 
 	case "shift+tab", "up":
-		m.formFocus = (m.formFocus + fieldCount - 1) % fieldCount
+		m.moveFocus(-1)
 		return m, nil
 
 	case "enter":
@@ -363,10 +423,15 @@ func (m Model) updateForm(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 
 func (m Model) buildFormRule() (sshconfig.ForwardRule, error) {
 	var rule sshconfig.ForwardRule
+	rule.Dynamic = m.form[fieldType] == "dynamic"
 	rule.Remote = m.form[fieldType] == "remote"
-	rule.OnLogin = m.form[fieldOnLogin] == "yes"
+	rule.OnLogin = m.form[fieldOnLogin] == "yes" && !rule.Dynamic
 
 	listen := strings.TrimSpace(m.form[fieldListen])
+	if listen == "" && rule.Dynamic {
+		// Dynamic rules default to the conventional SOCKS port on loopback.
+		listen = "1080"
+	}
 	if listen == "" {
 		return rule, fmt.Errorf("listen address/port cannot be empty")
 	}
@@ -377,6 +442,9 @@ func (m Model) buildFormRule() (sshconfig.ForwardRule, error) {
 			return rule, fmt.Errorf("invalid listen port %q", listen)
 		}
 		rule.ListenPort = port
+		if rule.Dynamic && rule.ListenHost == "" {
+			rule.ListenHost = "127.0.0.1"
+		}
 	} else {
 		idx := strings.LastIndex(listen, ":")
 		host := strings.Trim(listen[:idx], "[]")
@@ -388,17 +456,19 @@ func (m Model) buildFormRule() (sshconfig.ForwardRule, error) {
 		rule.ListenPort = port
 	}
 
-	target := strings.TrimSpace(m.form[fieldTarget])
-	idx := strings.LastIndex(target, ":")
-	if idx <= 0 || idx == len(target)-1 {
-		return rule, fmt.Errorf("target must be host:port, got %q", target)
+	if !rule.Dynamic {
+		target := strings.TrimSpace(m.form[fieldTarget])
+		idx := strings.LastIndex(target, ":")
+		if idx <= 0 || idx == len(target)-1 {
+			return rule, fmt.Errorf("target must be host:port, got %q", target)
+		}
+		rule.TargetHost = strings.Trim(target[:idx], "[]")
+		port, err := strconv.Atoi(target[idx+1:])
+		if err != nil {
+			return rule, fmt.Errorf("invalid target port in %q", target)
+		}
+		rule.TargetPort = port
 	}
-	rule.TargetHost = strings.Trim(target[:idx], "[]")
-	port, err := strconv.Atoi(target[idx+1:])
-	if err != nil {
-		return rule, fmt.Errorf("invalid target port in %q", target)
-	}
-	rule.TargetPort = port
 
 	if err := rule.Validate(); err != nil {
 		return rule, err
@@ -435,7 +505,13 @@ func (m Model) View() string {
 	// second help bar inside the box.
 
 	content := strings.Join(lines, "\n")
-	return lipgloss.NewStyle().Width(m.width).MaxWidth(m.width).Render(boxStyle.Render(content))
+	// Stretch the box to the full available width. lipgloss Width covers the
+	// content and padding; only the border (1 column per side) sits outside,
+	// so subtract it to land on exactly m.width total.
+	if m.width > 2 {
+		return boxStyle.Width(m.width - 2).MaxWidth(m.width).Render(content)
+	}
+	return boxStyle.Render(content)
 }
 
 // FormOpen reports whether the add/edit rule form is currently shown.
@@ -520,15 +596,21 @@ func (m Model) renderList() []string {
 		}
 
 		typ := "[L]"
-		if r.Remote {
-			typ = "[R]"
+		typFG := theme.ColorBlue
+		if r.Dynamic {
+			typ, typFG = "[D]", theme.ColorOrange
+		} else if r.Remote {
+			typ, typFG = "[R]", theme.ColorBlue
 		}
 		// ":port" when nothing is bound explicitly, "host:port" otherwise.
 		listen := fmt.Sprintf(":%d", r.ListenPort)
 		if r.ListenHost != "" {
 			listen = fmt.Sprintf("%s:%d", r.ListenHost, r.ListenPort)
 		}
-		target := fmt.Sprintf("%s:%d", r.TargetHost, r.TargetPort)
+		target := "any"
+		if !r.Dynamic {
+			target = fmt.Sprintf("%s:%d", r.TargetHost, r.TargetPort)
+		}
 
 		onLogin, onLoginFG := "no", theme.ColorMuted
 		if r.OnLogin {
@@ -544,7 +626,7 @@ func (m Model) renderList() []string {
 
 		lines = append(lines, tableRow(
 			rowCell(dot, colActive, dotFG, dotBold),
-			rowCell(typ, colType, theme.ColorBlue, true),
+			rowCell(typ, colType, typFG, true),
 			rowCell(listen, colListen, textFG, textBold),
 			rowCell(target, colTarget, textFG, textBold),
 			rowCell(onLogin, onLoginW, onLoginFG, textBold),
@@ -558,14 +640,20 @@ func (m Model) renderForm() []string {
 	// Placeholders are direction-aware: for local forwards the listen port
 	// lives on this machine and the target is reached via the server; for
 	// remote forwards that flips — the listen port opens on the server and
-	// the target resolves from this machine.
+	// the target resolves from this machine. Dynamic rules only bind a local
+	// SOCKS port; destinations are resolved per-connection.
 	placeholders := map[formField]string{}
-	if m.form[fieldType] == "remote" {
-		placeholders[fieldListen] = "e.g. 9090 or 0.0.0.0:9090"
-		placeholders[fieldTarget] = "e.g. localhost:22 (your PC)"
-	} else {
-		placeholders[fieldListen] = "e.g. 8080 or 127.0.0.1:8080"
-		placeholders[fieldTarget] = "e.g. localhost:80 (your server)"
+	switch m.form[fieldType] {
+	case "dynamic":
+		placeholders[fieldListen] = "e.g. 1080 or 127.0.0.1:1080"
+	default:
+		if m.form[fieldType] == "remote" {
+			placeholders[fieldListen] = "e.g. 9090 or 0.0.0.0:9090"
+			placeholders[fieldTarget] = "e.g. localhost:22 (your PC)"
+		} else {
+			placeholders[fieldListen] = "e.g. 8080 or 127.0.0.1:8080"
+			placeholders[fieldTarget] = "e.g. localhost:80 (your server)"
+		}
 	}
 	toggles := map[formField]bool{fieldType: true, fieldOnLogin: true}
 
@@ -577,14 +665,12 @@ func (m Model) renderForm() []string {
 	lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(theme.ColorText).Render(action))
 	lines = append(lines, "")
 
-	for i := 0; i < int(fieldCount); i++ {
-		f := formField(i)
-
+	for _, f := range m.visibleFields() {
 		lblFG, lblBold := theme.ColorSubtext, false
 		if m.formFocus == f {
 			lblFG, lblBold = theme.ColorSecondary, true
 		}
-		lbl := rowCell(labels[i], formLabelW, lblFG, lblBold)
+		lbl := rowCell(labels[f], formLabelW, lblFG, lblBold)
 
 		var val, hint string
 		if toggles[f] {
@@ -607,6 +693,13 @@ func (m Model) renderForm() []string {
 		}
 
 		lines = append(lines, tableRow(lbl, val, hint))
+	}
+
+	if m.isDynamicForm() {
+		lines = append(lines, "")
+		lines = append(lines, lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(
+			"SOCKS proxy: unauthenticated, loopback binds only. After enabling, use e.g. "+
+				"export HTTPS_PROXY=socks5h://127.0.0.1:<port> ('c' on a dynamic rule copies it)."))
 	}
 	return lines
 }

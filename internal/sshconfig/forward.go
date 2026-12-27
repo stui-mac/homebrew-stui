@@ -15,16 +15,29 @@ import (
 // Format:
 //
 //	StuiForward <local|remote> <auto|manual> [<bind_host>:]<listen_port> <target_host>:<target_port>
+//	StuiForward dynamic manual [<bind_host>:]<listen_port>
+//
+// The dynamic form has no target fields (destinations are per-connection) and
+// must be manual: v1 rejects on-login dynamic rules because `ssh -O cancel`
+// cannot tear down a flag-based -D forward.
 const ForwardDirective = "StuiForward"
 
 // ForwardRule is a single per-host port forwarding rule. A local rule listens
 // on the client side and forwards to the target through the server (ssh -L);
 // a remote rule makes the server listen and forwards back to the target
-// (ssh -R). OnLogin marks rules that stui establishes when the master
-// connection is set up ("on login"); the rest can be toggled at runtime.
+// (ssh -R); a dynamic rule opens a local SOCKS proxy (ssh -D) whose
+// destinations are resolved per-connection. OnLogin marks rules that stui
+// establishes when the master connection is set up ("on login"); the rest can
+// be toggled at runtime.
 type ForwardRule struct {
 	// Remote selects a remote forward (-R); false is a local forward (-L).
+	// Ignored when Dynamic is true.
 	Remote bool `json:"remote"`
+
+	// Dynamic selects a dynamic SOCKS proxy forward (-D). Dynamic rules
+	// carry no target; ListenHost must be loopback (the proxy is
+	// unauthenticated) and OnLogin is not supported in v1.
+	Dynamic bool `json:"dynamic"`
 
 	// ListenHost is the optional bind address for the listening side. Empty
 	// means ssh's default (loopback / all interfaces depending on GatewayPorts).
@@ -49,6 +62,21 @@ func (r ForwardRule) Validate() error {
 	if r.ListenPort <= 0 || r.ListenPort > 65535 {
 		return fmt.Errorf("listen port %d out of range", r.ListenPort)
 	}
+	if r.Dynamic {
+		if strings.TrimSpace(r.TargetHost) != "" || r.TargetPort != 0 {
+			return fmt.Errorf("dynamic forward must not have a target")
+		}
+		if r.OnLogin {
+			return fmt.Errorf("dynamic forward cannot be on-login (stui cancels it by killing the helper process)")
+		}
+		// The SOCKS proxy is unauthenticated: refuse non-loopback binds.
+		// Loopback hosts ("localhost", "127.0.0.1", "::1", "[::1]") pass;
+		// anything else — including malformed hosts — is rejected.
+		if r.ListenHost != "" && !isLoopbackHost(r.ListenHost) {
+			return fmt.Errorf("dynamic forward bind host %q is not loopback — the unauthenticated SOCKS proxy may only bind to 127.0.0.1/::1", r.ListenHost)
+		}
+		return nil
+	}
 	if strings.TrimSpace(r.TargetHost) == "" {
 		return fmt.Errorf("target host cannot be empty")
 	}
@@ -65,6 +93,17 @@ func (r ForwardRule) Validate() error {
 	return nil
 }
 
+// isLoopbackHost reports whether h names the loopback interface: the literal
+// "localhost", an IPv4/IPv6 loopback address, or the bracketed "[::1]" form.
+func isLoopbackHost(h string) bool {
+	h = strings.Trim(h, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // normalizeListenHost wraps a bare IPv6 address in brackets so it survives
 // round trips through ssh spec strings ([addr]:port:host:port).
 func normalizeListenHost(h string) string {
@@ -79,20 +118,27 @@ func isBracketedIPv6(h string) bool {
 		net.ParseIP(strings.Trim(h, "[]")) != nil
 }
 
-// Flag returns the ssh command-line flag for the rule ("-L" or "-R").
+// Flag returns the ssh command-line flag for the rule ("-L", "-R" or "-D").
 func (r ForwardRule) Flag() string {
+	if r.Dynamic {
+		return "-D"
+	}
 	if r.Remote {
 		return "-R"
 	}
 	return "-L"
 }
 
-// Spec returns the ssh forwarding specification string
-// "[bind_address:]port:host:hostport".
+// Spec returns the ssh forwarding specification string. For local/remote rules
+// it is "[bind_address:]port:host:hostport"; for dynamic rules (ssh -D) it is
+// just the listener: "[bind_address:]port".
 func (r ForwardRule) Spec() string {
 	listen := strconv.Itoa(r.ListenPort)
 	if r.ListenHost != "" {
 		listen = r.ListenHost + ":" + listen
+	}
+	if r.Dynamic {
+		return listen
 	}
 	return fmt.Sprintf("%s:%s:%d", listen, r.TargetHost, r.TargetPort)
 }
@@ -105,10 +151,6 @@ func (r ForwardRule) Key() string {
 
 // String returns a human-readable one-line description of the rule.
 func (r ForwardRule) String() string {
-	dir := "local"
-	if r.Remote {
-		dir = "remote"
-	}
 	listen := fmt.Sprintf(":%d", r.ListenPort)
 	if r.ListenHost != "" {
 		listen = r.ListenHost + ":" + listen
@@ -117,17 +159,26 @@ func (r ForwardRule) String() string {
 	if r.OnLogin {
 		onLogin = "on login"
 	}
+	if r.Dynamic {
+		return fmt.Sprintf("[dynamic] socks %s (%s)", listen, onLogin)
+	}
+	dir := "local"
+	if r.Remote {
+		dir = "remote"
+	}
 	return fmt.Sprintf("[%s] %s -> %s:%d (%s)", dir, listen, r.TargetHost, r.TargetPort, onLogin)
 }
 
 // DirectiveValue serializes the rule as the value of a StuiForward directive,
-// e.g. "local auto 8080 localhost:80".
+// e.g. "local auto 8080 localhost:80" or "dynamic manual 1080".
 func (r ForwardRule) DirectiveValue() (string, error) {
 	if err := r.Validate(); err != nil {
 		return "", err
 	}
 	dir := "local"
-	if r.Remote {
+	if r.Dynamic {
+		dir = "dynamic"
+	} else if r.Remote {
 		dir = "remote"
 	}
 	mode := "manual"
@@ -137,6 +188,9 @@ func (r ForwardRule) DirectiveValue() (string, error) {
 	listen := strconv.Itoa(r.ListenPort)
 	if r.ListenHost != "" {
 		listen = r.ListenHost + ":" + listen
+	}
+	if r.Dynamic {
+		return fmt.Sprintf("%s %s %s", dir, mode, listen), nil
 	}
 	return fmt.Sprintf("%s %s %s %s:%d", dir, mode, listen, r.TargetHost, r.TargetPort), nil
 }
@@ -201,10 +255,13 @@ func ParseForwardRule(spec string, remote bool) (ForwardRule, error) {
 // ParseForwardDirective parses the value of a StuiForward directive:
 //
 //	<local|remote> <auto|manual> [<bind_host>:]<listen_port> <target_host>:<target_port>
+//	dynamic manual [<bind_host>:]<listen_port>
+//
+// Unknown directions are rejected with a clear error rather than misparsed.
 func ParseForwardDirective(value string) (ForwardRule, error) {
 	fields := strings.Fields(value)
-	if len(fields) != 4 {
-		return ForwardRule{}, fmt.Errorf("StuiForward expects 4 fields, got %d: %q", len(fields), value)
+	if len(fields) < 3 {
+		return ForwardRule{}, fmt.Errorf("StuiForward expects at least 3 fields, got %d: %q", len(fields), value)
 	}
 
 	var rule ForwardRule
@@ -213,8 +270,10 @@ func ParseForwardDirective(value string) (ForwardRule, error) {
 		rule.Remote = false
 	case "remote":
 		rule.Remote = true
+	case "dynamic":
+		rule.Dynamic = true
 	default:
-		return ForwardRule{}, fmt.Errorf("StuiForward direction must be local or remote, got %q", fields[0])
+		return ForwardRule{}, fmt.Errorf("StuiForward direction must be local, remote or dynamic, got %q", fields[0])
 	}
 
 	switch strings.ToLower(fields[1]) {
@@ -226,20 +285,29 @@ func ParseForwardDirective(value string) (ForwardRule, error) {
 		return ForwardRule{}, fmt.Errorf("StuiForward mode must be auto or manual, got %q", fields[1])
 	}
 
-	listenPart := fields[2]
-	if h, pStr, err := net.SplitHostPort(listenPart); err == nil {
-		port, pErr := strconv.Atoi(pStr)
-		if pErr != nil {
-			return ForwardRule{}, fmt.Errorf("invalid listen port in %q: %w", value, pErr)
+	if rule.Dynamic {
+		if len(fields) != 3 {
+			return ForwardRule{}, fmt.Errorf("StuiForward dynamic takes exactly 3 fields (no target), got %d: %q", len(fields), value)
 		}
-		rule.ListenHost = normalizeListenHost(h)
-		rule.ListenPort = port
-	} else {
-		port, pErr := strconv.Atoi(listenPart)
-		if pErr != nil {
-			return ForwardRule{}, fmt.Errorf("invalid listen spec in %q", value)
+		var err error
+		rule.ListenHost, rule.ListenPort, err = parseListenPart(fields[2], value)
+		if err != nil {
+			return ForwardRule{}, err
 		}
-		rule.ListenPort = port
+		if err := rule.Validate(); err != nil {
+			return ForwardRule{}, fmt.Errorf("invalid StuiForward %q: %w", value, err)
+		}
+		return rule, nil
+	}
+
+	if len(fields) != 4 {
+		return ForwardRule{}, fmt.Errorf("StuiForward expects 4 fields, got %d: %q", len(fields), value)
+	}
+
+	var err error
+	rule.ListenHost, rule.ListenPort, err = parseListenPart(fields[2], value)
+	if err != nil {
+		return ForwardRule{}, err
 	}
 
 	targetPart := fields[3]
@@ -261,6 +329,23 @@ func ParseForwardDirective(value string) (ForwardRule, error) {
 		return ForwardRule{}, fmt.Errorf("invalid StuiForward %q: %w", value, err)
 	}
 	return rule, nil
+}
+
+// parseListenPart parses the listen half of a StuiForward directive
+// ("port" or "[host:]port") into its normalized host and numeric port.
+func parseListenPart(listenPart, value string) (host string, port int, err error) {
+	if h, pStr, splErr := net.SplitHostPort(listenPart); splErr == nil {
+		port, err := strconv.Atoi(pStr)
+		if err != nil {
+			return "", 0, fmt.Errorf("invalid listen port in %q: %w", value, err)
+		}
+		return normalizeListenHost(h), port, nil
+	}
+	port, aErr := strconv.Atoi(listenPart)
+	if aErr != nil {
+		return "", 0, fmt.Errorf("invalid listen spec in %q", value)
+	}
+	return "", port, nil
 }
 
 // ParseForwardRules parses every StuiForward/LocalForward/RemoteForward value

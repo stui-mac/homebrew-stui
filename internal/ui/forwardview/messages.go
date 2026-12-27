@@ -18,3 +18,11 @@ type ToggleMsg struct {
 	Rule   sshconfig.ForwardRule
 	Enable bool
 }
+
+// CopyProxyMsg asks the app to copy the SOCKS proxy usage snippet
+// ("export HTTPS_PROXY=socks5h://host:port") of a dynamic rule to the
+// clipboard.
+type CopyProxyMsg struct {
+	Host string
+	Rule sshconfig.ForwardRule
+}
