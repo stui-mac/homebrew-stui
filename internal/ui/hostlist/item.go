@@ -28,6 +28,11 @@ var (
 			Foreground(lipgloss.Color("196")).
 			Bold(true)
 
+	// badgeReconnectingStyle: amber, near the Lost styling but distinct.
+	badgeReconnectingStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("214")).
+				Bold(true)
+
 	selectedItemStyle = lipgloss.NewStyle().
 				Border(lipgloss.NormalBorder(), false, false, false, true).
 				BorderForeground(lipgloss.Color("63")).
@@ -64,6 +69,8 @@ func RenderBadge(state sshconfig.ConnectionState) string {
 		return badgeConnectedStyle.Render(badgeText)
 	case sshconfig.StateLost:
 		return badgeLostStyle.Render(badgeText)
+	case sshconfig.StateReconnecting:
+		return badgeReconnectingStyle.Render(badgeText)
 	default:
 		return badgeDisconnectedStyle.Render(badgeText)
 	}
@@ -72,6 +79,11 @@ func RenderBadge(state sshconfig.ConnectionState) string {
 // HostItem wraps an sshconfig.HostEntry for use in bubbles/list.
 type HostItem struct {
 	Host sshconfig.HostEntry
+	// ReconnectAttempt and ReconnectMax carry the reconnect supervisor
+	// progress ("⟳ reconnecting (2/10)") while the host is in
+	// StateReconnecting. Both are zero otherwise.
+	ReconnectAttempt int
+	ReconnectMax     int
 }
 
 // FilterValue enables fuzzy filtering across alias, hostname, user, port, and jump host.
@@ -135,6 +147,9 @@ func (d HostDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 	}
 
 	badge := RenderBadge(item.Host.ConnectionState)
+	if item.Host.ConnectionState == sshconfig.StateReconnecting && item.ReconnectAttempt > 0 {
+		badge += " " + badgeReconnectingStyle.Render(fmt.Sprintf("(%d/%d)", item.ReconnectAttempt, item.ReconnectMax))
+	}
 	titleLine := fmt.Sprintf("%-28s %s", aliasText, badge)
 
 	// 2. Details line

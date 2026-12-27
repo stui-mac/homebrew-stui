@@ -69,6 +69,13 @@ var (
 			Background(ColorRed).
 			Padding(0, 1)
 
+	// BadgeReconnecting: amber family, between Connecting (yellow) and Lost (red).
+	BadgeReconnecting = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("#11111B")).
+				Background(ColorOrange).
+				Padding(0, 1)
+
 	// Footer & Keymap Styles
 	FooterBarStyle = lipgloss.NewStyle().
 			Background(ColorDarkBg).
@@ -154,6 +161,8 @@ func RenderStatusBadge(state sshconfig.ConnectionState) string {
 		return BadgeConnecting.Render("CONNECTING")
 	case sshconfig.StateLost:
 		return BadgeLost.Render("LOST")
+	case sshconfig.StateReconnecting:
+		return BadgeReconnecting.Render("RECONNECTING")
 	default:
 		return BadgeDisconnected.Render("DISCONNECTED")
 	}

@@ -51,6 +51,15 @@ type ServerSession struct {
 	HasSFTP      bool
 	LastScreen   Screen
 
+	// SFTPWasOpen remembers that the SFTP view was live when the master
+	// connection dropped, so the revival pipeline re-opens the client over
+	// the new master. DroppedAt records when the drop happened for the
+	// "reconnected after Ns" summary, ReconnectAttempts the supervisor's
+	// attempt count at revival time.
+	SFTPWasOpen       bool
+	DroppedAt         time.Time
+	ReconnectAttempts int
+
 	// ActiveForwards tracks port forwarding rules established on this host's
 	// master connection, keyed by sshconfig.ForwardRule.Key() (direction +
 	// spec). Stores the full rule so deleted rules can still be cancelled at
@@ -141,6 +150,26 @@ type SFTPClientReadyMsg struct {
 type SFTPClientErrorMsg struct {
 	Host string
 	Err  error
+}
+
+// ReviveForwardsMsg reports the outcome of replaying a session's runtime
+// (non-on-login) forwards after an automatic reconnect: on-login rules ride
+// the relaunched master command, everything else is re-established via
+// ForwardMgr.Enable.
+type ReviveForwardsMsg struct {
+	Host     string
+	Restored int
+	Total    int
+	Errs     []string
+}
+
+// RestoreResultMsg reports the outcome of running a host's StuiRestore
+// command on the revived master connection.
+type RestoreResultMsg struct {
+	Host    string
+	Command string
+	Output  string
+	Err     error
 }
 
 // ImportYubiKeyFinishedMsg signals that the interactive YubiKey ssh-keygen shell process exited.

@@ -46,6 +46,12 @@ func (m *Manager) GetOrCreateSession(host string, opts ...Option) (*MasterSessio
 			log.Printf("[master/mgr] Reusing active MasterSession for %q (state=%v)", host, s.GetState())
 			return s, nil
 		}
+		if s.GetState() == StateReconnecting {
+			// A fresh connect request supersedes the supervisor loop: stop
+			// the old session (which cancels the loop) and build a new one.
+			log.Printf("[master/mgr] Stopping reconnecting MasterSession for %q before recreating", host)
+			_ = s.Stop()
+		}
 		log.Printf("[master/mgr] Recreating inactive MasterSession for %q (prior state=%v)", host, s.GetState())
 	} else {
 		log.Printf("[master/mgr] Creating new MasterSession for %q", host)

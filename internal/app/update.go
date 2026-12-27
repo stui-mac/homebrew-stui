@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -88,6 +89,12 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ForwardDoneMsg:
 		cmds = append(cmds, m.handleForwardDoneMsg(msg)...)
+
+	case ReviveForwardsMsg:
+		cmds = append(cmds, m.handleReviveForwardsMsg(msg)...)
+
+	case RestoreResultMsg:
+		cmds = append(cmds, m.handleRestoreResultMsg(msg)...)
 
 	case hostlist.SaveHostMsg:
 		cmds = append(cmds, m.handleSaveHostMsg(msg)...)
@@ -333,7 +340,11 @@ func (m *AppModel) handleMasterStateMsg(msg MasterStateMsg) []tea.Cmd {
 	hostAlias := msg.Update.Host
 	log.Printf("[app] MasterStateMsg: host=%q state=%v err=%v", hostAlias, msg.Update.State, msg.Update.Err)
 
-	if msg.Update.State == master.StateConnected {
+	if msg.Update.State == master.StateConnected && msg.Update.Revived {
+		// Automatic reconnect succeeded: the session object survived the
+		// blip, so run the revival pipeline instead of creating a session.
+		cmds = append(cmds, m.handleRevivedMsg(msg)...)
+	} else if msg.Update.State == master.StateConnected {
 		// Single-connection policy (defense in depth): if a session for a
 		// different host somehow came up while another is live, drop the
 		// older one so exactly one connection remains.
@@ -412,8 +423,22 @@ func (m *AppModel) handleMasterStateMsg(msg MasterStateMsg) []tea.Cmd {
 			m.leaveConnectingScreen()
 			cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
 		} else if wasTracked {
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Connection lost to %s", hostAlias), true, 5*time.Second))
+			// Give-up/cancel/auth escalation from the reconnect supervisor
+			// lands here too: StateLost is only emitted once the supervisor
+			// has stopped retrying, so this remains the single teardown UX.
+			toastMsg := fmt.Sprintf("Connection lost to %s", hostAlias)
+			switch {
+			case errors.Is(msg.Update.Err, master.ErrReconnectCancelled):
+				toastMsg = fmt.Sprintf("Reconnecting to %s cancelled", hostAlias)
+			case errors.Is(msg.Update.Err, master.ErrAuthRequired):
+				toastMsg = fmt.Sprintf("Reconnect to %s needs interactive authentication — reconnect manually", hostAlias)
+			}
+			cmds = append(cmds, m.setToast(toastMsg, true, 5*time.Second))
 		}
+	} else if msg.Update.State == master.StateReconnecting {
+		// The supervisor is retrying: keep the session object (and its
+		// forward set) alive, freeze the SFTP client, and show progress.
+		cmds = append(cmds, m.handleReconnectingMsg(msg)...)
 	} else {
 		// Intermediate states (e.g. Connecting): keep the state listener
 		// chain alive, otherwise the following StateConnected would never
@@ -1311,6 +1336,13 @@ func (m *AppModel) globalKeyMsg(msg tea.KeyMsg) (tea.Cmd, bool) {
 		if m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !forwardsTab {
 			_ = m.Shutdown()
 			return tea.Quit, true
+		}
+
+	case "C":
+		// Cancel an in-flight automatic reconnect (→ Lost teardown). Only
+		// consumes the key when a supervisor loop is actually running.
+		if cmd, consumed := m.cancelReconnect(); consumed {
+			return cmd, true
 		}
 
 	case "?", "h", "H":

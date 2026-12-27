@@ -85,6 +85,17 @@ func LintContent(content string, filename string) []ValidationWarning {
 			}
 		}
 
+		// Check for an empty StuiRestore directive (nothing to run on revive)
+		if strings.EqualFold(directive, RestoreDirective) && strings.TrimSpace(value) == "" {
+			warnings = append(warnings, ValidationWarning{
+				File:      filename,
+				Line:      lineNum,
+				Directive: RestoreDirective,
+				Message:   "StuiRestore directive has no command.",
+				Advice:    "Provide a non-interactive command to run after an automatic reconnect, or remove the directive.",
+			})
+		}
+
 		// Check for Include of macOS system config /etc/ssh/ssh_config
 		if strings.EqualFold(directive, "Include") && strings.Contains(value, "/etc/ssh/ssh_config") {
 			warnings = append(warnings, ValidationWarning{

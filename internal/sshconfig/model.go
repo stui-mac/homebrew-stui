@@ -17,6 +17,9 @@ const (
 	StateConnected
 	// StateLost indicates the master connection was unexpectedly terminated.
 	StateLost
+	// StateReconnecting indicates the master connection dropped unexpectedly
+	// and the reconnect supervisor is retrying (automatic revival in progress).
+	StateReconnecting
 )
 
 // String returns the human-readable name of the connection state.
@@ -30,6 +33,8 @@ func (s ConnectionState) String() string {
 		return "Connected"
 	case StateLost:
 		return "Lost"
+	case StateReconnecting:
+		return "Reconnecting"
 	default:
 		return "Unknown"
 	}
@@ -46,6 +51,8 @@ func (s ConnectionState) Badge() string {
 		return "[✓] Connected"
 	case StateLost:
 		return "[!] Lost"
+	case StateReconnecting:
+		return "[⟳] Reconnecting"
 	default:
 		return "[?] Unknown"
 	}
@@ -62,6 +69,8 @@ func (s ConnectionState) Icon() string {
 		return "✓"
 	case StateLost:
 		return "!"
+	case StateReconnecting:
+		return "⟳"
 	default:
 		return "?"
 	}
@@ -90,6 +99,11 @@ type HostEntry struct {
 	// Forwards lists the per-host port forwarding rules configured for this
 	// host (StuiForward / LocalForward / RemoteForward directives).
 	Forwards []ForwardRule `json:"forwards,omitempty"`
+
+	// RestoreCommand is the optional StuiRestore directive: a non-interactive
+	// shell command stui runs on the new master connection after an automatic
+	// reconnect succeeds (e.g. re-attach tmux). Empty when not configured.
+	RestoreCommand string `json:"restore_command,omitempty"`
 
 	// RawConfig stores all resolved or raw configuration options for this host.
 	RawConfig map[string][]string `json:"raw_config,omitempty"`

@@ -88,6 +88,10 @@ type Model struct {
 	// error dialog is dismissed (e.g. back to the host form with input intact).
 	returnToDialogAfterError DialogState
 
+	// reconnectInfo tracks reconnect supervisor progress per host (lowercased
+	// alias -> [attempt, max]) so the badge survives item rebuilds.
+	reconnectInfo map[string][2]int
+
 	width  int
 	height int
 	err    error
@@ -124,6 +128,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete host")),
 			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
 			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
+			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "cancel reconnect")),
 		}
 	}
 
@@ -810,10 +815,28 @@ func (m *Model) SetHostState(alias string, state sshconfig.ConnectionState) {
 		if hItem, ok := it.(HostItem); ok {
 			if strings.EqualFold(hItem.Host.Alias, alias) {
 				hItem.Host.ConnectionState = state
+				if state != sshconfig.StateReconnecting {
+					hItem.ReconnectAttempt = 0
+					hItem.ReconnectMax = 0
+				} else if info, ok := m.reconnectInfo[strings.ToLower(alias)]; ok {
+					hItem.ReconnectAttempt = info[0]
+					hItem.ReconnectMax = info[1]
+				}
 				m.hostList.SetItem(i, hItem)
 			}
 		}
 	}
+}
+
+// SetReconnectInfo records the reconnect supervisor progress for a host and
+// refreshes its badge ("⟳ reconnecting (N/M)"). attempt/max are ignored for
+// hosts not in StateReconnecting.
+func (m *Model) SetReconnectInfo(alias string, attempt, max int) {
+	if m.reconnectInfo == nil {
+		m.reconnectInfo = make(map[string][2]int)
+	}
+	m.reconnectInfo[strings.ToLower(alias)] = [2]int{attempt, max}
+	m.SetHostState(alias, sshconfig.StateReconnecting)
 }
 
 // SetHosts replaces all host entries in the model and updates the list.
@@ -821,7 +844,12 @@ func (m *Model) SetHosts(hosts []sshconfig.HostEntry) {
 	m.hosts = hosts
 	items := make([]list.Item, len(hosts))
 	for i, h := range hosts {
-		items[i] = HostItem{Host: h}
+		item := HostItem{Host: h}
+		if info, ok := m.reconnectInfo[strings.ToLower(h.Alias)]; ok && h.ConnectionState == sshconfig.StateReconnecting {
+			item.ReconnectAttempt = info[0]
+			item.ReconnectMax = info[1]
+		}
+		items[i] = item
 	}
 	m.hostList.SetItems(items)
 }

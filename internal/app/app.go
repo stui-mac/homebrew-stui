@@ -1290,6 +1290,10 @@ func (m *AppModel) startConnectCmd(host sshconfig.HostEntry) tea.Cmd {
 			log.Printf("[app] Adding on-login forward args for %q: %v", host.Alias, fwdArgs)
 			opts = append(opts, master.WithExtraArgs(fwdArgs...))
 		}
+		// Auto-reconnect is on by default (TASK-auto-reconnect): an
+		// unexpected master drop enters the supervisor loop instead of the
+		// teardown UX; the on-login forward flags ride the relaunch too.
+		opts = append(opts, master.WithReconnectPolicy(master.DefaultReconnectPolicy()))
 		opts = append(opts, master.WithCmdHook(func(cmd *exec.Cmd) {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = pts, pts, pts
 			// Make ssh a session leader with the PTY slave as controlling
@@ -1381,7 +1385,9 @@ func (m *AppModel) isModalActive() bool {
 // It also refreshes the Port Forwards tab's live connection context.
 func (m *AppModel) syncHostStates() {
 	for _, h := range m.HostList.Hosts() {
-		if h.ConnectionState == sshconfig.StateLost {
+		// StateLost hosts keep their badge until they reconnect; hosts in
+		// StateReconnecting keep the supervisor's progress badge.
+		if h.ConnectionState == sshconfig.StateLost || h.ConnectionState == sshconfig.StateReconnecting {
 			continue
 		}
 		desired := sshconfig.StateDisconnected

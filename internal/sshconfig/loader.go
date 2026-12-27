@@ -289,6 +289,9 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 	// 7. Port forwarding rules (StuiForward plus standard *Forward directives)
 	forwards := ParseForwardRules(rawConfig)
 
+	// 8. Optional restore command (StuiRestore), run after automatic reconnect.
+	restore := ParseRestoreCommand(rawConfig[RestoreDirective])
+
 	return HostEntry{
 		Alias:           alias,
 		HostName:        hostName,
@@ -297,6 +300,7 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 		IdentityFiles:   identityFiles,
 		ProxyJump:       strings.TrimSpace(proxyJump),
 		Forwards:        forwards,
+		RestoreCommand:  restore,
 		RawConfig:       rawConfig,
 		ConnectionState: StateDisconnected,
 	}
@@ -446,11 +450,19 @@ func SaveHostEntry(configPath string, host HostEntry, originalAlias string) (*Ho
 		}
 		forwardLines.WriteString(fmt.Sprintf("    %s %s\n", ForwardDirective, value))
 	}
-	if forwardLines.Len() > 0 {
-		// StuiForward is stui-specific; tell OpenSSH to ignore it so the
-		// master connection (launched with -F on this file) does not abort.
-		newBlock.WriteString("    IgnoreUnknown " + ForwardDirective + "\n")
+	if forwardLines.Len() > 0 || strings.TrimSpace(host.RestoreCommand) != "" {
+		// StuiForward/StuiRestore are stui-specific; tell OpenSSH to ignore
+		// them so the master connection (launched with -F on this file) does
+		// not abort.
+		ignored := []string{ForwardDirective}
+		if strings.TrimSpace(host.RestoreCommand) != "" {
+			ignored = append(ignored, RestoreDirective)
+		}
+		newBlock.WriteString("    IgnoreUnknown " + strings.Join(ignored, " ") + "\n")
 		newBlock.WriteString(forwardLines.String())
+		if restore := strings.TrimSpace(host.RestoreCommand); restore != "" {
+			newBlock.WriteString(fmt.Sprintf("    %s %s\n", RestoreDirective, restore))
+		}
 	}
 
 	targetAlias := originalAlias

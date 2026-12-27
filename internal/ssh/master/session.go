@@ -30,6 +30,9 @@ const (
 	StateConnected = sshconfig.StateConnected
 	// StateLost indicates the master process dropped or socket disconnected unexpectedly.
 	StateLost = sshconfig.StateLost
+	// StateReconnecting indicates an unexpected drop was detected and the
+	// reconnect supervisor is retrying the master connection.
+	StateReconnecting = sshconfig.StateReconnecting
 )
 
 var (
@@ -44,6 +47,20 @@ type StateUpdate struct {
 	Host  string
 	State State
 	Err   error
+
+	// Attempt is the reconnect attempt number for StateReconnecting updates
+	// (and the successful attempt number on a Revived StateConnected update).
+	// Zero for all non-reconnect transitions.
+	Attempt int
+
+	// Revived marks a StateConnected update that completed an automatic
+	// reconnect (as opposed to a fresh connect), so the app can run the
+	// revival pipeline instead of creating a new session.
+	Revived bool
+
+	// Downtime is how long the connection had been down before a Revived
+	// StateConnected update; zero otherwise.
+	Downtime time.Duration
 }
 
 // MasterSession manages the OpenSSH ControlMaster child process and control socket lifecycle.
@@ -71,6 +88,20 @@ type MasterSession struct {
 	serverAliveCountMax int
 	pollInterval        time.Duration
 	stopTimeout         time.Duration
+
+	// lastCtx records the context passed to the most recent Start, so the
+	// reconnect supervisor can derive attempt contexts from the same tree.
+	lastCtx context.Context
+
+	// Reconnect supervisor state. reconnecting is true while the supervisor
+	// loop is running; reconnectCancel terminates it on demand (CancelReconnect
+	// or Stop). reconnectSleep and reconnectRand are injectable for tests.
+	reconnectPolicy   ReconnectPolicy
+	reconnecting      bool
+	reconnectCancel   context.CancelFunc
+	reconnectAttemptN int
+	reconnectSleep    func(d time.Duration) bool // returns false when cancelled
+	reconnectRand     func() float64
 }
 
 // sessionRun holds the per-start lifecycle state of a single Start run.
@@ -83,6 +114,11 @@ type sessionRun struct {
 	readyOnce sync.Once
 	readyChan chan struct{}
 	waitDone  chan struct{}
+	// waitCh carries the result of a cmd.Wait() that was already performed
+	// elsewhere (reconnect attempts poll for process exit while waiting for
+	// the socket). When non-nil, monitorProcess consumes it instead of
+	// calling Wait a second time. Buffered with capacity 1.
+	waitCh chan error
 }
 
 // Option configures a MasterSession.
@@ -187,6 +223,16 @@ func WithOutputWriter(w io.Writer) Option {
 	}
 }
 
+// WithReconnectPolicy enables and configures the automatic reconnect
+// supervisor. When the policy is disabled (the default for bare sessions;
+// the app opts in explicitly), an unexpected master exit still lands in
+// StateLost exactly as before.
+func WithReconnectPolicy(p ReconnectPolicy) Option {
+	return func(s *MasterSession) {
+		s.reconnectPolicy = p
+	}
+}
+
 // NewSession creates an initialized MasterSession for the specified target host.
 func NewSession(host string, opts ...Option) (*MasterSession, error) {
 	if host == "" {
@@ -207,6 +253,8 @@ func NewSession(host string, opts ...Option) (*MasterSession, error) {
 		serverAliveCountMax: 3,
 		pollInterval:        50 * time.Millisecond,
 		stopTimeout:         1500 * time.Millisecond,
+		reconnectSleep:      func(d time.Duration) bool { time.Sleep(d); return true },
+		reconnectRand:       randFloat,
 	}
 
 	for _, opt := range opts {
@@ -242,17 +290,52 @@ func (s *MasterSession) Process() *os.Process {
 
 // emitState sends a StateUpdate non-blockingly to StateChan.
 func (s *MasterSession) emitState(state State, err error) {
-	update := StateUpdate{
-		Host:  s.Host,
-		State: state,
-		Err:   err,
-	}
+	s.emitStateFull(StateUpdate{Host: s.Host, State: state, Err: err})
+}
+
+// emitStateFull sends a fully populated StateUpdate non-blockingly to StateChan.
+func (s *MasterSession) emitStateFull(update StateUpdate) {
 	select {
 	case s.StateChan <- update:
 	default:
 		go func() {
 			s.StateChan <- update
 		}()
+	}
+}
+
+// IsReconnecting reports whether the reconnect supervisor loop is running.
+func (s *MasterSession) IsReconnecting() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reconnecting
+}
+
+// ReconnectAttempts returns the current reconnect attempt number (0 when the
+// supervisor is not running).
+func (s *MasterSession) ReconnectAttempts() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reconnectAttemptN
+}
+
+// ReconnectPolicy returns the configured reconnect policy.
+func (s *MasterSession) ReconnectPolicy() ReconnectPolicy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reconnectPolicy
+}
+
+// CancelReconnect terminates an in-flight reconnect loop. The supervisor then
+// emits StateLost (with ErrReconnectCancelled) so the app tears the session
+// down through the normal give-up path. A no-op when not reconnecting.
+func (s *MasterSession) CancelReconnect() {
+	s.mu.RLock()
+	cancel := s.reconnectCancel
+	s.mu.RUnlock()
+	if cancel != nil {
+		log.Printf("[master:%s] Reconnect cancelled by caller", s.Host)
+		cancel()
 	}
 }
 
@@ -402,30 +485,13 @@ drainLoop:
 	run.ctx, run.cancel = context.WithCancel(ctx)
 	s.run = run
 	s.stopped = false
+	s.lastCtx = ctx
 	s.State = StateConnecting
 	s.mu.Unlock()
 
 	s.emitState(StateConnecting, nil)
 
-	// Command flags as defined in specification
-	args := []string{
-		"-N",
-		"-M",
-		"-S", s.SocketPath,
-	}
-	if s.configFile != "" {
-		args = append(args, "-F", s.configFile)
-	}
-	args = append(args,
-		"-o", fmt.Sprintf("ServerAliveInterval=%d", s.serverAliveInterval),
-		"-o", fmt.Sprintf("ServerAliveCountMax=%d", s.serverAliveCountMax),
-		"-o", "PermitLocalCommand=yes",
-		"-o", "LocalCommand=echo STUI_READY",
-	)
-	if len(s.extraArgs) > 0 {
-		args = append(args, s.extraArgs...)
-	}
-	args = append(args, s.Host)
+	args := s.buildMasterArgs()
 
 	log.Printf("[master:%s] Launching OpenSSH: %s %s", s.Host, sshBin, strings.Join(args, " "))
 
@@ -480,6 +546,33 @@ drainLoop:
 	go s.monitorProcess(run, cmd)
 
 	return nil
+}
+
+// buildMasterArgs assembles the ssh master command line. extraOpts are
+// inserted before the per-run extra args (forwarding flags) and the target
+// host; the reconnect supervisor uses it to relaunch with e.g. BatchMode=yes
+// while keeping the on-login forwarding flags, so those revive for free.
+func (s *MasterSession) buildMasterArgs(extraOpts ...string) []string {
+	args := []string{
+		"-N",
+		"-M",
+		"-S", s.SocketPath,
+	}
+	if s.configFile != "" {
+		args = append(args, "-F", s.configFile)
+	}
+	args = append(args,
+		"-o", fmt.Sprintf("ServerAliveInterval=%d", s.serverAliveInterval),
+		"-o", fmt.Sprintf("ServerAliveCountMax=%d", s.serverAliveCountMax),
+		"-o", "PermitLocalCommand=yes",
+		"-o", "LocalCommand=echo STUI_READY",
+	)
+	args = append(args, extraOpts...)
+	if len(s.extraArgs) > 0 {
+		args = append(args, s.extraArgs...)
+	}
+	args = append(args, s.Host)
+	return args
 }
 
 // MarkReady externally signals that the master connection is established,
@@ -540,7 +633,14 @@ func (s *MasterSession) pollReadiness(run *sessionRun) {
 
 // monitorProcess waits for process termination and emits state updates.
 func (s *MasterSession) monitorProcess(run *sessionRun, cmd *exec.Cmd) {
-	waitErr := cmd.Wait()
+	var waitErr error
+	if run.waitCh != nil {
+		// Reconnect handoff: the attempt already called Wait while polling
+		// for readiness; pick up its result instead of double-Waiting.
+		waitErr = <-run.waitCh
+	} else {
+		waitErr = cmd.Wait()
+	}
 
 	s.mu.Lock()
 	wasStopped := s.stopped
@@ -559,6 +659,14 @@ func (s *MasterSession) monitorProcess(run *sessionRun, cmd *exec.Cmd) {
 		s.State = StateDisconnected
 		s.mu.Unlock()
 		s.emitState(StateDisconnected, nil)
+	} else if s.reconnectPolicy.Enabled && oldState == StateConnected {
+		// Unexpected drop of a live connection: hand over to the reconnect
+		// supervisor instead of tearing the session down immediately. State
+		// moves to StateReconnecting; StateLost is only emitted if the
+		// supervisor gives up, is cancelled, or needs interactive auth.
+		s.State = StateReconnecting
+		s.mu.Unlock()
+		s.startReconnectLoop(waitErr)
 	} else {
 		s.State = StateLost
 		s.mu.Unlock()
@@ -624,6 +732,43 @@ func (s *MasterSession) runControlExit() error {
 	return nil
 }
 
+// RunMuxedCommand executes a one-shot command over the established master
+// socket (`ssh [-F cfg] -S <sock> -o BatchMode=yes <host> <command>`) using
+// the session's binary, bundle and environment. It powers the StuiRestore
+// revival step: the command must be non-interactive and its output is
+// captured for the caller's exit-status report.
+func (s *MasterSession) RunMuxedCommand(command string, timeout time.Duration) (string, error) {
+	if !s.IsConnected() {
+		return "", ErrNotRunning
+	}
+	sshBin, err := s.GetSSHBinary()
+	if err != nil {
+		return "", err
+	}
+	env, err := s.buildEnv()
+	if err != nil {
+		return "", err
+	}
+
+	args := []string{}
+	if s.configFile != "" {
+		args = append(args, "-F", s.configFile)
+	}
+	args = append(args, "-S", s.SocketPath, "-o", "BatchMode=yes", s.Host, command)
+
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, sshBin, args...)
+	cmd.Env = env
+	log.Printf("[master:%s] Running muxed command: %s %s", s.Host, sshBin, strings.Join(args, " "))
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 // Stop gracefully shuts down the master connection and cleans up sockets.
 func (s *MasterSession) Stop() error {
 	s.mu.Lock()
@@ -634,9 +779,17 @@ func (s *MasterSession) Stop() error {
 	s.stopped = true
 	run := s.run
 	cmd := s.Cmd
+	reconnectCancel := s.reconnectCancel
 	s.mu.Unlock()
 
 	log.Printf("[master:%s] Stopping master session (current state=%v)", s.Host, s.State)
+
+	// A deliberate stop must never resurrect the connection: terminate any
+	// in-flight reconnect loop first (the wasStopped guard alone is not
+	// enough, the loop may be mid-sleep between attempts).
+	if reconnectCancel != nil {
+		reconnectCancel()
+	}
 
 	if run != nil && run.cancel != nil {
 		run.cancel()
