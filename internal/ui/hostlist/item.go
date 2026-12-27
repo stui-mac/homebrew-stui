@@ -33,6 +33,17 @@ var (
 				Foreground(lipgloss.Color("214")).
 				Bold(true)
 
+	// Known-hosts awareness badges: green known, yellow new, red changed.
+	badgeHostKeyKnownStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("42"))
+
+	badgeHostKeyNewStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("220"))
+
+	badgeHostKeyChangedStyle = lipgloss.NewStyle().
+					Foreground(lipgloss.Color("196")).
+					Bold(true)
+
 	selectedItemStyle = lipgloss.NewStyle().
 				Border(lipgloss.NormalBorder(), false, false, false, true).
 				BorderForeground(lipgloss.Color("63")).
@@ -76,6 +87,21 @@ func RenderBadge(state sshconfig.ConnectionState) string {
 	}
 }
 
+// RenderHostKeyBadge formats the known-hosts status badge ("✓ known" /
+// "? new" / "⚠ changed"); an empty status renders nothing.
+func RenderHostKeyBadge(status string) string {
+	switch status {
+	case "known":
+		return badgeHostKeyKnownStyle.Render("✓ known")
+	case "new":
+		return badgeHostKeyNewStyle.Render("? new")
+	case "changed":
+		return badgeHostKeyChangedStyle.Render("⚠ changed")
+	default:
+		return ""
+	}
+}
+
 // HostItem wraps an sshconfig.HostEntry for use in bubbles/list.
 type HostItem struct {
 	Host sshconfig.HostEntry
@@ -84,6 +110,9 @@ type HostItem struct {
 	// StateReconnecting. Both are zero otherwise.
 	ReconnectAttempt int
 	ReconnectMax     int
+	// HostKeyStatus is the known-hosts badge: "known" (✓ green), "new"
+	// (? yellow) or "changed" (⚠ red). Empty when not probed yet.
+	HostKeyStatus string
 }
 
 // FilterValue enables fuzzy filtering across alias, hostname, user, port, and jump host.
@@ -149,6 +178,9 @@ func (d HostDelegate) Render(w io.Writer, m list.Model, index int, listItem list
 	badge := RenderBadge(item.Host.ConnectionState)
 	if item.Host.ConnectionState == sshconfig.StateReconnecting && item.ReconnectAttempt > 0 {
 		badge += " " + badgeReconnectingStyle.Render(fmt.Sprintf("(%d/%d)", item.ReconnectAttempt, item.ReconnectMax))
+	}
+	if kh := RenderHostKeyBadge(item.HostKeyStatus); kh != "" {
+		badge += "  " + kh
 	}
 	titleLine := fmt.Sprintf("%-28s %s", aliasText, badge)
 

@@ -32,8 +32,8 @@ func newAppWithHosts(t *testing.T, hosts []sshconfig.HostEntry) *AppModel {
 
 func TestHostListMouseClickConnects(t *testing.T) {
 	hosts := []sshconfig.HostEntry{
-		{Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
-		{Alias: "bravo", HostName: "5.6.7.8", User: "u2", Port: 22},
+		{StrictHostKeyChecking: "no", Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
+		{StrictHostKeyChecking: "no", Alias: "bravo", HostName: "1.2.3.4", User: "u1", Port: 22},
 	}
 	app := newAppWithHosts(t, hosts)
 	if app.ActiveScreen != ScreenHostList {
@@ -94,7 +94,7 @@ func TestKeyListMouseClickOnHostsTabDoesNothing(t *testing.T) {
 
 func TestHostListMouseClickOnChromeDoesNotConnect(t *testing.T) {
 	hosts := []sshconfig.HostEntry{
-		{Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
+		{StrictHostKeyChecking: "no", Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
 	}
 	app := newAppWithHosts(t, hosts)
 
@@ -108,7 +108,7 @@ func TestHostListMouseClickOnChromeDoesNotConnect(t *testing.T) {
 
 func TestHostListMouseClickIgnoredOffHostListScreen(t *testing.T) {
 	hosts := []sshconfig.HostEntry{
-		{Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
+		{StrictHostKeyChecking: "no", Alias: "alpha", HostName: "1.2.3.4", User: "u1", Port: 22},
 	}
 	app := newAppWithHosts(t, hosts)
 	app.ActiveScreen = ScreenSessionHub

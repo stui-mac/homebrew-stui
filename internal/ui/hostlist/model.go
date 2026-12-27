@@ -3,6 +3,7 @@ package hostlist
 import (
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -10,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"stui/internal/knownhosts"
 	"stui/internal/sshconfig"
 	"stui/internal/sshkey"
 	"stui/internal/ui/forwardview"
@@ -49,6 +51,9 @@ const (
 	DialogPickIdentity
 	DialogAssignKey
 	DialogError
+	DialogHostKeyAccept
+	DialogHostKeyChanged
+	DialogKnownHosts
 )
 
 // Model represents the Host and Key Management component.
@@ -74,6 +79,14 @@ type Model struct {
 	pickIdentityDialog PickIdentityDialog
 	assignKeyDialog    AssignKeyToHostDialog
 	errorDialog        ErrorDialog
+
+	// Host-key awareness dialogs and per-host status badges.
+	acceptDialog     HostKeyAcceptDialog
+	changedDialog    HostKeyChangedDialog
+	knownHostsDialog KnownHostsDialog
+	// hostKeyStatus caches known/new/changed per lowercased alias so badges
+	// survive reloads, mirroring reconnectInfo.
+	hostKeyStatus map[string]string
 
 	// forwardsView manages the port forwarding rules of the host selected
 	// in the Hosts tab; it is created lazily when the Forwards tab is first
@@ -126,6 +139,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 			key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit host")),
 			key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "pick identity")),
 			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete host")),
+			key.NewBinding(key.WithKeys("k"), key.WithHelp("k", "known hosts")),
 			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
 			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
 			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "cancel reconnect")),
@@ -173,7 +187,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 
 // Init initializes the component commands.
 func (m Model) Init() tea.Cmd {
-	return m.ReloadKeysCmd()
+	return tea.Batch(m.ReloadKeysCmd(), m.ScanHostKeyBadgesCmd())
 }
 
 // ActiveTab returns the currently selected tab.
@@ -325,9 +339,16 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			// Refresh the rule list from the reloaded config.
 			m.syncForwardsView()
 		}
+		// Refresh known-hosts badges off the UI loop (async, cached).
+		return m, m.ScanHostKeyBadgesCmd()
 
 	case KeysLoadedMsg:
 		m.SetKeys(msg.Keys)
+
+	case HostKeyBadgesScannedMsg:
+		for alias, status := range msg.Statuses {
+			m.SetHostKeyStatus(alias, status)
+		}
 
 	case ReloadMsg:
 		return m, tea.Batch(m.ReloadCmd(), m.ReloadKeysCmd())
@@ -434,6 +455,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					m.confirmDialog = NewConfirmDeleteDialog("Delete SSH Host", item.Host.Alias, false)
 					m.activeDialog = DialogConfirmDelete
 					return m, nil
+				}
+
+			case "k":
+				// Open the known_hosts entry manager for the selected host.
+				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
+					return m.OpenKnownHostsDialogFor(item.Host)
 				}
 			}
 		} else if m.activeTab == TabKeys {
@@ -622,6 +649,66 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+
+	case DialogHostKeyAccept:
+		if m.acceptDialog.Update(msg) {
+			host := m.acceptDialog.Host
+			m.activeDialog = DialogNone
+			if m.acceptDialog.accepted && m.acceptDialog.sel < len(m.acceptDialog.Keys) {
+				key := m.acceptDialog.Keys[m.acceptDialog.sel]
+				return m, func() tea.Msg {
+					return AcceptHostKeyMsg{Host: host, Key: key}
+				}
+			}
+			return m, func() tea.Msg {
+				return AbortHostKeyMsg{Host: host}
+			}
+		}
+		return m, nil
+
+	case DialogHostKeyChanged:
+		if m.changedDialog.Update(msg) {
+			host := m.changedDialog.Host
+			stored := m.changedDialog.Stored
+			key := m.changedDialog.Key
+			updated := m.changedDialog.update
+			m.activeDialog = DialogNone
+			if updated {
+				return m, func() tea.Msg {
+					return UpdateHostKeyMsg{Host: host, Stored: stored, Key: key}
+				}
+			}
+			return m, func() tea.Msg {
+				return AbortHostKeyMsg{Host: host}
+			}
+		}
+		return m, nil
+
+	case DialogKnownHosts:
+		// KnownHostsLoadedMsg refreshes the entry list even while idle.
+		if lk, ok := msg.(KnownHostsLoadedMsg); ok {
+			m.knownHostsDialog.Update(lk)
+			return m, nil
+		}
+		if m.knownHostsDialog.Update(msg) {
+			host := m.knownHostsDialog.Host
+			remove := m.knownHostsDialog.RemoveReq
+			copyFp := m.knownHostsDialog.CopyReq
+			m.activeDialog = DialogNone
+			var cmds []tea.Cmd
+			if remove != nil {
+				cmds = append(cmds, func() tea.Msg {
+					return RemoveKnownHostEntryMsg{Host: host, Entry: *remove}
+				})
+			}
+			if copyFp != "" {
+				cmds = append(cmds, func() tea.Msg {
+					return CopyFingerprintMsg{Fingerprint: copyFp}
+				})
+			}
+			return m, tea.Batch(cmds...)
+		}
+		return m, nil
 	}
 
 	return m, nil
@@ -693,6 +780,12 @@ func (m Model) View() string {
 			dlgContent = m.assignKeyDialog.View()
 		case DialogError:
 			dlgContent = m.errorDialog.View()
+		case DialogHostKeyAccept:
+			dlgContent = m.acceptDialog.View()
+		case DialogHostKeyChanged:
+			dlgContent = m.changedDialog.View()
+		case DialogKnownHosts:
+			dlgContent = m.knownHostsDialog.View()
 		}
 		if m.width > 0 && m.height > 0 {
 			return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, dlgContent)
@@ -849,9 +942,134 @@ func (m *Model) SetHosts(hosts []sshconfig.HostEntry) {
 			item.ReconnectAttempt = info[0]
 			item.ReconnectMax = info[1]
 		}
+		if st, ok := m.hostKeyStatus[strings.ToLower(h.Alias)]; ok {
+			item.HostKeyStatus = st
+		}
 		items[i] = item
 	}
 	m.hostList.SetItems(items)
+}
+
+// SetHostKeyStatus records the known/new/changed badge for a host ("" clears
+// it) and refreshes its list row.
+func (m *Model) SetHostKeyStatus(alias, status string) {
+	if m.hostKeyStatus == nil {
+		m.hostKeyStatus = make(map[string]string)
+	}
+	if status == "" {
+		delete(m.hostKeyStatus, strings.ToLower(alias))
+	} else {
+		m.hostKeyStatus[strings.ToLower(alias)] = status
+	}
+	items := m.hostList.Items()
+	for i, it := range items {
+		if hItem, ok := it.(HostItem); ok && strings.EqualFold(hItem.Host.Alias, alias) {
+			hItem.HostKeyStatus = status
+			m.hostList.SetItem(i, hItem)
+		}
+	}
+}
+
+// HostKeyStatus returns the cached known/new/changed status for a host.
+func (m Model) HostKeyStatus(alias string) string {
+	return m.hostKeyStatus[strings.ToLower(alias)]
+}
+
+// OpenHostKeyAcceptDialog shows the first-connect fingerprint dialog for a
+// newly probed host key set.
+func (m *Model) OpenHostKeyAcceptDialog(host sshconfig.HostEntry, keys []knownhosts.ProbedKey) {
+	m.acceptDialog = NewHostKeyAcceptDialog(host, keys)
+	m.activeDialog = DialogHostKeyAccept
+}
+
+// OpenHostKeyChangedDialog shows the changed-key verification dialog.
+func (m *Model) OpenHostKeyChangedDialog(host sshconfig.HostEntry, stored []knownhosts.Entry, key knownhosts.ProbedKey) {
+	m.changedDialog = NewHostKeyChangedDialog(host, stored, key)
+	m.activeDialog = DialogHostKeyChanged
+}
+
+// OpenKnownHostsDialogFor opens the known_hosts entry manager for a host and
+// kicks off the async entry load.
+func (m *Model) OpenKnownHostsDialogFor(host sshconfig.HostEntry) (Model, tea.Cmd) {
+	m.knownHostsDialog = NewKnownHostsDialog(host)
+	m.activeDialog = DialogKnownHosts
+	return *m, m.LoadKnownHostsCmd(host)
+}
+
+// LoadKnownHostsCmd reads all known_hosts entries matching the host (all key
+// types, all files) off the UI loop.
+func (m Model) LoadKnownHostsCmd(host sshconfig.HostEntry) tea.Cmd {
+	files := knownhosts.DefaultFiles(host.KnownHostsFile, host.GlobalKnownHostsFile)
+	hostname := host.KnownHostName()
+	port := host.Port
+	alias := host.Alias
+	return func() tea.Msg {
+		entries, err := knownhosts.Lookup(hostname, port, files)
+		if err != nil {
+			log.Printf("[hostlist] known_hosts lookup for %q failed: %v", alias, err)
+		}
+		return KnownHostsLoadedMsg{
+			Host:    sshconfig.HostEntry{Alias: alias},
+			Entries: entries,
+		}
+	}
+}
+
+// ScanHostKeyBadgesCmd classifies every configured host against the local
+// known_hosts files (known / new; "changed" only surfaces via the connect
+// flow or a post-hoc banner) without blocking the UI loop. Hosts with
+// StrictHostKeyChecking no/off stay badge-free by user choice.
+func (m Model) ScanHostKeyBadgesCmd() tea.Cmd {
+	hosts := append([]sshconfig.HostEntry(nil), m.hosts...)
+	return func() tea.Msg {
+		statuses := make(map[string]string, len(hosts))
+		// Parse each distinct file set once per host is fine at this scale,
+		// but cache parsed files across hosts to keep reloads cheap.
+		cache := map[string][]knownhosts.Entry{}
+		for _, h := range hosts {
+			shc := strings.ToLower(strings.TrimSpace(h.StrictHostKeyChecking))
+			if shc == "no" || shc == "off" {
+				continue
+			}
+			files := knownhosts.DefaultFiles(h.KnownHostsFile, h.GlobalKnownHostsFile)
+			var all []knownhosts.Entry
+			for _, f := range files {
+				if entries, ok := cache[f]; ok {
+					all = append(all, entries...)
+					continue
+				}
+				entries, err := knownhosts.ParseFile(f)
+				if err != nil && !os.IsNotExist(err) {
+					log.Printf("[hostlist] known_hosts scan: %s: %v", f, err)
+				}
+				cache[f] = entries
+				all = append(all, entries...)
+			}
+			var effective int
+			for _, e := range all {
+				if e.Ignored || e.IsCA {
+					continue
+				}
+				if knownhosts.MatchesPattern(e, h.KnownHostName(), h.Port) {
+					effective++
+				}
+			}
+			if effective > 0 {
+				statuses[h.Alias] = "known"
+			} else {
+				statuses[h.Alias] = "new"
+			}
+		}
+		return HostKeyBadgesScannedMsg{Statuses: statuses}
+	}
+}
+
+// homeDir resolves the user's home directory for ~-contraction of file paths.
+func homeDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
+	}
+	return os.Getenv("HOME")
 }
 
 // SetKeys replaces all SSH key entries in the model and updates the list.

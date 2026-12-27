@@ -1,6 +1,7 @@
 package hostlist
 
 import (
+	"stui/internal/knownhosts"
 	"stui/internal/sshconfig"
 	"stui/internal/sshkey"
 )
@@ -75,6 +76,52 @@ type SetHostStateMsg struct {
 // ErrorMsg indicates a failure during host operations or config reload.
 type ErrorMsg struct {
 	Err error
+}
+
+// AcceptHostKeyMsg is dispatched when the user accepts a new host key in the
+// first-connect dialog; the app writes it to known_hosts and proceeds.
+type AcceptHostKeyMsg struct {
+	Host sshconfig.HostEntry
+	Key  knownhosts.ProbedKey
+}
+
+// AbortHostKeyMsg is dispatched when the user cancels the accept or
+// changed-key dialog; the app aborts the pending connection.
+type AbortHostKeyMsg struct {
+	Host sshconfig.HostEntry
+}
+
+// UpdateHostKeyMsg is dispatched when the user explicitly updates a changed
+// stored key; the app replaces the entry and reconnects.
+type UpdateHostKeyMsg struct {
+	Host   sshconfig.HostEntry
+	Stored []knownhosts.Entry
+	Key    knownhosts.ProbedKey
+}
+
+// RemoveKnownHostEntryMsg is dispatched when the user deletes a known_hosts
+// entry from the entry manager.
+type RemoveKnownHostEntryMsg struct {
+	Host  sshconfig.HostEntry
+	Entry knownhosts.Entry
+}
+
+// CopyFingerprintMsg is dispatched when the user copies a fingerprint to the
+// clipboard.
+type CopyFingerprintMsg struct {
+	Fingerprint string
+}
+
+// KnownHostsLoadedMsg carries known_hosts entries loaded for one host.
+type KnownHostsLoadedMsg struct {
+	Host    sshconfig.HostEntry
+	Entries []knownhosts.Entry
+}
+
+// HostKeyBadgesScannedMsg carries the async known/new badge classification
+// results for all configured hosts (alias -> "known"/"new").
+type HostKeyBadgesScannedMsg struct {
+	Statuses map[string]string
 }
 
 func (e ErrorMsg) Error() string {

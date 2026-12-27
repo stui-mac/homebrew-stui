@@ -89,6 +89,15 @@ type AppModel struct {
 
 	connectingHost string
 
+	// hostKeyBanner records hosts whose connect PTY printed OpenSSH's host key
+	// verification failure (changed key banner). The connecting-failure path
+	// consumes it to route the user into the changed-key dialog.
+	hostKeyBanner map[string]bool
+
+	// hostKeyFilesOverride pins the known_hosts files consulted by the
+	// known-hosts gate (tests); nil means the platform defaults.
+	hostKeyFilesOverride []string
+
 	// tmuxDialog is true while the tmux session name prompt is open; tmuxInput
 	// collects the name. tmuxRenameTarget is empty when the dialog creates a
 	// new session (F8) and names the session being renamed otherwise (F6).
@@ -1341,6 +1350,11 @@ func (m *AppModel) startConnectCmd(host sshconfig.HostEntry) tea.Cmd {
 				// The built-in output watcher is disabled in PTY mode; relay
 				// readiness directly when LocalCommand's echo shows up.
 				session.MarkReady()
+			}
+			// Catch OpenSSH's host key failure banners so a failed connect
+			// routes into the changed-key dialog instead of a dead-end toast.
+			if looksLikeHostKeyFailure(string(chunk)) {
+				m.noteHostKeyBanner(host.Alias)
 			}
 		})
 

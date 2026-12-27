@@ -194,7 +194,7 @@ func TestAppModel_ScreenTransitions(t *testing.T) {
 	}()
 
 	// 1. Host selection triggers ScreenConnecting
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 
 	if app.ActiveScreen != ScreenConnecting {
@@ -361,7 +361,7 @@ func TestAppModel_DisconnectAndQuickReconnect(t *testing.T) {
 	}()
 
 	// 1. Initial connect
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "root", Port: 22}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "root", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	if app.ActiveScreen != ScreenConnecting {
 		t.Fatalf("expected ScreenConnecting, got %d", app.ActiveScreen)
@@ -415,7 +415,7 @@ func TestAppModel_SessionPaneSwitching(t *testing.T) {
 	}()
 
 	// 1. Establish connected state
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "root", Port: 22}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "root", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{
@@ -497,7 +497,7 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 	}()
 
 	// 1. Connect to Server A (prod-server)
-	hostA := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	hostA := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: hostA})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{
@@ -527,7 +527,7 @@ func TestAppModel_SingleConnectionPolicy(t *testing.T) {
 
 	// 4. Connect to Server B (staging-server): the single-connection policy
 	// tears down the existing prod-server session first.
-	hostB := sshconfig.HostEntry{Alias: "staging-server", HostName: "10.0.0.50", User: "ubuntu", Port: 22}
+	hostB := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "staging-server", HostName: "10.0.0.50", User: "ubuntu", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: hostB})
 	if _, ok := app.Sessions["prod-server"]; ok {
 		t.Fatalf("expected prod-server to be disconnected by the single-connection policy")
@@ -589,7 +589,7 @@ func TestAppModel_ForwardsTabOwnsTextKeys(t *testing.T) {
 	defer func() { _ = app.Shutdown() }()
 
 	// Establish a (mock) connection so the Port Forwards tab exists.
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -638,7 +638,7 @@ func TestAppModel_ForwardsTabListModeDigitNavigation(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 22}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -728,7 +728,7 @@ func TestAppModel_TmuxTabAvailability(t *testing.T) {
 		_ = app.Shutdown()
 	}()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -778,7 +778,7 @@ func TestAppModel_TmuxSessionSwitcher(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -833,7 +833,7 @@ func TestAppModel_TmuxNameDialog(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -883,7 +883,7 @@ func TestAppModel_TmuxRenameDialog(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -928,7 +928,7 @@ func TestAppModel_TmuxSessionListTicker(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -966,7 +966,7 @@ func TestAppModel_TmuxSessionMenu(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	_, _ = app.Update(hostlist.ConnectMsg{Host: host})
 	_, _ = app.Update(MasterStateMsg{
 		Update: master.StateUpdate{Host: "prod-server", State: master.StateConnected},
@@ -1165,7 +1165,7 @@ func TestAppModel_ConnectAbortAndHangup(t *testing.T) {
 	app := New(AppConfig{ConfigPath: cfgPath})
 	defer func() { _ = app.Shutdown() }()
 
-	host := sshconfig.HostEntry{Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
+	host := sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "prod-server", HostName: "192.168.1.100", User: "admin", Port: 2222}
 	connect := func() {
 		t.Helper()
 		_, _ = app.Update(hostlist.ConnectMsg{Host: host})

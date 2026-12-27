@@ -283,6 +283,28 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 	// 5. ProxyJump
 	proxyJump, _ := cfg.Get(alias, "ProxyJump")
 
+	// 5b. Host-key related directives (known-hosts awareness)
+	hostKeyAlias, _ := cfg.Get(alias, "HostKeyAlias")
+	khFile := ""
+	if v, err := cfg.Get(alias, "UserKnownHostsFile"); err == nil {
+		khFile = strings.TrimSpace(v)
+	}
+	if khFile == "" {
+		if v, err := cfg.Get(alias, "KnownHostsFile"); err == nil {
+			khFile = strings.TrimSpace(v)
+		}
+	}
+	globalKH, _ := cfg.Get(alias, "GlobalKnownHostsFile")
+	hashKH := false
+	if v, err := cfg.Get(alias, "HashKnownHosts"); err == nil {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "yes", "true", "1":
+			hashKH = true
+		}
+	}
+	shc, _ := cfg.Get(alias, "StrictHostKeyChecking")
+	shc = strings.ToLower(strings.TrimSpace(shc))
+
 	// 6. RawConfig options
 	rawConfig := collectRawConfig(cfg, alias)
 
@@ -293,16 +315,21 @@ func resolveHostEntry(cfg *ssh_config.Config, alias string, defaultUser string) 
 	restore := ParseRestoreCommand(rawConfig[RestoreDirective])
 
 	return HostEntry{
-		Alias:           alias,
-		HostName:        hostName,
-		User:            usr,
-		Port:            port,
-		IdentityFiles:   identityFiles,
-		ProxyJump:       strings.TrimSpace(proxyJump),
-		Forwards:        forwards,
-		RestoreCommand:  restore,
-		RawConfig:       rawConfig,
-		ConnectionState: StateDisconnected,
+		Alias:                 alias,
+		HostName:              hostName,
+		User:                  usr,
+		Port:                  port,
+		IdentityFiles:         identityFiles,
+		ProxyJump:             strings.TrimSpace(proxyJump),
+		HostKeyAlias:          strings.TrimSpace(hostKeyAlias),
+		KnownHostsFile:        khFile,
+		GlobalKnownHostsFile:  strings.TrimSpace(globalKH),
+		HashKnownHosts:        hashKH,
+		StrictHostKeyChecking: shc,
+		Forwards:              forwards,
+		RestoreCommand:        restore,
+		RawConfig:             rawConfig,
+		ConnectionState:       StateDisconnected,
 	}
 }
 

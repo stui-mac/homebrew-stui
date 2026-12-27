@@ -78,6 +78,24 @@ func (m *AppModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, sub...)
 
+	case hostKeyProbedMsg:
+		cmds = append(cmds, m.handleHostKeyProbedMsg(msg)...)
+
+	case hostlist.AcceptHostKeyMsg:
+		cmds = append(cmds, m.handleAcceptHostKeyMsg(msg)...)
+
+	case hostlist.UpdateHostKeyMsg:
+		cmds = append(cmds, m.handleUpdateHostKeyMsg(msg)...)
+
+	case hostlist.AbortHostKeyMsg:
+		cmds = append(cmds, m.handleAbortHostKeyMsg(msg)...)
+
+	case hostlist.RemoveKnownHostEntryMsg:
+		cmds = append(cmds, m.handleRemoveKnownHostEntryMsg(msg)...)
+
+	case hostlist.CopyFingerprintMsg:
+		cmds = append(cmds, m.handleCopyFingerprintMsg(msg)...)
+
 	case forwardview.SavedMsg:
 		cmds = append(cmds, m.handleSaveForwardsMsg(msg)...)
 
@@ -414,14 +432,27 @@ func (m *AppModel) handleMasterStateMsg(msg MasterStateMsg) []tea.Cmd {
 		_, wasTracked := m.Sessions[hostAlias]
 		m.removeSession(hostAlias)
 		if m.ActiveScreen == ScreenConnecting && m.connectingHost == hostAlias {
-			errMsg := "Connection dropped"
-			if msg.Update.Err != nil {
-				errMsg = msg.Update.Err.Error()
-			}
 			// The attempt is over: leave the connecting screen instead of
 			// stranding the user on a dead spinner with no way out.
 			m.leaveConnectingScreen()
-			cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
+			if m.takeHostKeyBanner(hostAlias) {
+				// OpenSSH rejected the server's host key (changed banner):
+				// probe the server and open the changed-key dialog with
+				// old-vs-new fingerprints instead of a dead-end toast.
+				hostEntry := sshconfig.HostEntry{Alias: hostAlias}
+				if h := findHost(m.HostList.Hosts(), hostAlias); h != nil {
+					hostEntry = *h
+				} else if m.SelectedHost != nil && strings.EqualFold(m.SelectedHost.Alias, hostAlias) {
+					hostEntry = *m.SelectedHost
+				}
+				cmds = append(cmds, m.probeHostKeysCmd(hostEntry))
+			} else {
+				errMsg := "Connection dropped"
+				if msg.Update.Err != nil {
+					errMsg = msg.Update.Err.Error()
+				}
+				cmds = append(cmds, m.setToast(fmt.Sprintf("Connection failed: %s", errMsg), true, 5*time.Second))
+			}
 		} else if wasTracked {
 			// Give-up/cancel/auth escalation from the reconnect supervisor
 			// lands here too: StateLost is only emitted once the supervisor
@@ -512,20 +543,35 @@ func (m *AppModel) handleConnectMsg(msg hostlist.ConnectMsg) ([]tea.Cmd, bool) {
 		return cmds, true
 	}
 
-	// Single-connection policy: stui keeps at most one live session. If
-	// the user picks a different host from the list, tear the existing
-	// connection down before starting the new attempt.
+	// Known-hosts gate (advisory): unknown hosts get a keyscan probe and an
+	// in-TUI accept dialog before connecting; hosts with stored keys proceed
+	// as today. Probe failures never block the connect.
+	if gate := m.hostKeyGate(msg.Host); gate != nil {
+		h := msg.Host
+		m.SelectedHost = &h
+		return []tea.Cmd{gate}, true
+	}
+
+	cmds = append(cmds, m.beginConnect(msg.Host)...)
+	return cmds, false
+}
+
+// beginConnect tears down any live session (single-connection policy) and
+// moves to the connecting screen with a fresh master connection attempt.
+func (m *AppModel) beginConnect(host sshconfig.HostEntry) []tea.Cmd {
+	var cmds []tea.Cmd
 	if cmd := m.disconnectAllSessions(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
 
-	m.SelectedHost = &msg.Host
-	m.connectingHost = msg.Host.Alias
+	h := host
+	m.SelectedHost = &h
+	m.connectingHost = host.Alias
 	m.ActiveScreen = ScreenConnecting
-	m.Connecting = connecting.New(msg.Host, m.Width, m.contentHeight())
+	m.Connecting = connecting.New(host, m.Width, m.contentHeight())
 	m.Footer.SetState(helpfooter.ScreenConnecting)
-	cmds = append(cmds, m.Connecting.Init(), m.startConnectCmd(msg.Host))
-	return cmds, false
+	cmds = append(cmds, m.Connecting.Init(), m.startConnectCmd(host))
+	return cmds
 }
 
 // handleCancelConnectMsg aborts an in-flight connection attempt.

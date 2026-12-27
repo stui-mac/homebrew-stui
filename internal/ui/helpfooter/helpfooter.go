@@ -114,6 +114,9 @@ type KeyMap struct {
 
 	// SFTP transfer queue dialog
 	SFTPQueue key.Binding
+
+	// Host list: known_hosts entry manager
+	KnownHosts key.Binding
 }
 
 // DefaultKeyMap returns the standard key bindings.
@@ -131,6 +134,7 @@ func DefaultKeyMap() KeyMap {
 		EditHost:     key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		PickIdentity: key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "identity")),
 		DeleteHost:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
+		KnownHosts:   key.NewBinding(key.WithKeys("k"), key.WithHelp("k", "known hosts")),
 		GenKey:       key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "gen key")),
 		CopyKey:      key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy pubkey")),
 		ImportKey:    key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "import yubikey")),
@@ -349,7 +353,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 func (m Model) ShortHelp() []key.Binding {
 	switch m.activeState {
 	case ScreenHostList:
-		return m.ordered(m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit, m.keys.QuitTab)
+		return m.ordered(m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.KnownHosts, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit, m.keys.QuitTab)
 	case ScreenKeyList:
 		return m.ordered(m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit, m.keys.QuitTab)
 	case ScreenForwards:
@@ -467,7 +471,7 @@ func (m Model) FullHelp() [][]key.Binding {
 	case ScreenHostList:
 		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Up, m.keys.Down, m.keys.Connect, m.keys.SwitchTab},
-			{m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost},
+			{m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.KnownHosts},
 			{m.keys.Filter, m.keys.ReloadConf, m.keys.QuitTab, m.keys.Help, m.keys.Quit},
 		})
 	case ScreenKeyList:

@@ -52,7 +52,7 @@ func TestSingleConnectionPolicyDisconnectsExistingSession(t *testing.T) {
 
 	// User picks beta from the host list: the existing alpha session must be
 	// torn down before the new connection attempt starts.
-	_, _ = app.Update(hostlist.ConnectMsg{Host: sshconfig.HostEntry{Alias: "beta", HostName: "127.0.0.1", Port: 1}})
+	_, _ = app.Update(hostlist.ConnectMsg{Host: sshconfig.HostEntry{StrictHostKeyChecking: "no", Alias: "beta", HostName: "127.0.0.1", Port: 1}})
 
 	if _, ok := app.Sessions["alpha"]; ok {
 		t.Errorf("alpha session survived a new ConnectMsg; single-connection policy violated")

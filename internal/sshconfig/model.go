@@ -96,6 +96,26 @@ type HostEntry struct {
 	// ProxyJump is the configured jump host string.
 	ProxyJump string `json:"proxy_jump,omitempty"`
 
+	// HostKeyAlias is the configured HostKeyAlias: the name used in
+	// known_hosts lookups instead of HostName when set.
+	HostKeyAlias string `json:"host_key_alias,omitempty"`
+
+	// KnownHostsFile is the user known_hosts file (UserKnownHostsFile /
+	// KnownHostsFile). Empty means ~/.ssh/known_hosts.
+	KnownHostsFile string `json:"known_hosts_file,omitempty"`
+
+	// GlobalKnownHostsFile is the configured GlobalKnownHostsFile. Empty means
+	// the platform default (/etc/ssh/ssh_known_hosts, +...2 on Linux).
+	GlobalKnownHostsFile string `json:"global_known_hosts_file,omitempty"`
+
+	// HashKnownHosts enables writing hashed host entries when stui appends.
+	HashKnownHosts bool `json:"hash_known_hosts,omitempty"`
+
+	// StrictHostKeyChecking is the configured StrictHostKeyChecking value,
+	// lowercased ("yes"/"no"/"ask"/"accept-new"). "no"/"off" makes stui stay
+	// completely quiet about this host.
+	StrictHostKeyChecking string `json:"strict_host_key_checking,omitempty"`
+
 	// Forwards lists the per-host port forwarding rules configured for this
 	// host (StuiForward / LocalForward / RemoteForward directives).
 	Forwards []ForwardRule `json:"forwards,omitempty"`
@@ -126,6 +146,18 @@ func (h HostEntry) Target() string {
 		return fmt.Sprintf("%s@%s:%d", user, host, h.Port)
 	}
 	return fmt.Sprintf("%s@%s", user, host)
+}
+
+// KnownHostName returns the name used for known_hosts lookups: HostKeyAlias
+// when configured, otherwise HostName (falling back to Alias).
+func (h HostEntry) KnownHostName() string {
+	if h.HostKeyAlias != "" {
+		return h.HostKeyAlias
+	}
+	if h.HostName != "" {
+		return h.HostName
+	}
+	return h.Alias
 }
 
 // Get returns the first configured value for the given case-insensitive SSH config key.
