@@ -120,7 +120,6 @@ The UI is fully keyboard-driven — a help footer at the bottom of every screen 
 cmd/stui/            Entry point: flags, logging, signal handling, Bubble Tea bootstrap
 internal/
   app/               Top-level application model, state machine, view routing, and runtime port-forward actions
-  appstore/          (reserved, currently empty)
   bundle/            Discovery/validation of OpenSSH binaries (bundled or system)
   ssh/
     forward/         Runtime port-forward lifecycle (establish/cancel local -L and remote -R rules)
