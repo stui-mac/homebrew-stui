@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"stui/internal/auth/memzero"
 )
 
 // PromptType identifies the category of SSH authentication / verification prompt.
@@ -123,7 +125,13 @@ func (s *PromptScanner) Write(p []byte) (n int, err error) {
 	// Append to sliding window buffer
 	s.buffer = append(s.buffer, p...)
 	if len(s.buffer) > s.maxBufLength {
-		s.buffer = s.buffer[len(s.buffer)-s.maxBufLength:]
+		// Memory hygiene: zero the evicted prefix before dropping it. The
+		// window can hold text around password/PIN prompts; leaving stale
+		// copies of the discarded tail in freed capacity would defeat the
+		// point of wiping on Reset.
+		drop := len(s.buffer) - s.maxBufLength
+		memzero.Bytes(s.buffer[:drop])
+		s.buffer = s.buffer[drop:]
 	}
 
 	s.scanBufferLocked()
@@ -166,10 +174,13 @@ func (s *PromptScanner) scanBufferLocked() {
 	}
 }
 
-// Reset clears the matched state and internal sliding buffer.
+// Reset clears the matched state and internal sliding buffer. The buffer
+// contents (which may include text around password/PIN prompts) are zeroed
+// first, not just dropped.
 func (s *PromptScanner) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	memzero.Bytes(s.buffer)
 	s.buffer = nil
 	s.lastMatched = PromptTypeNone
 }

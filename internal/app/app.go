@@ -16,7 +16,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/creack/pty"
 
+	"stui/internal/auth/memzero"
 	"stui/internal/bundle"
+	"stui/internal/clipboard"
 	sftpclient "stui/internal/sftp/client"
 	"stui/internal/ssh/forward"
 	"stui/internal/ssh/master"
@@ -115,6 +117,15 @@ type AppModel struct {
 	// tmuxTickerOn is true while the periodic tmux session list refresh
 	// (one tick per minute) is scheduled.
 	tmuxTickerOn bool
+
+	// pasteWarnText holds clipboard content that LooksLikeSecret and is
+	// awaiting the user's confirmation before being pasted into the embedded
+	// shell (TASK-secrets-hygiene.md Part 4). While non-empty it owns the
+	// keyboard: y/Enter pastes, n/Esc cancels. pasteWarnShell is the terminal
+	// the confirmed paste goes to. No paste history is kept; the text is
+	// dropped (not retained) once resolved.
+	pasteWarnText  string
+	pasteWarnShell *shellrunner.EmbeddedShell
 
 	mu       sync.Mutex
 	shutdown bool
@@ -516,14 +527,64 @@ func clampPaneRow(y, paneH int) int {
 
 // pasteClipboard writes the system clipboard contents into the embedded
 // terminal's PTY, the same way a terminal emulator's paste command does.
+//
+// This is one of stui's mediated paste paths (the others being stui's own
+// dialogs): stui sees the bytes here, so secret-looking content triggers a
+// confirmation prompt before reaching the shell. Secrets typed directly on
+// the wire during a tea.ExecProcess handoff are invisible to stui and remain
+// OpenSSH/terminal territory (documented limitation).
+//
+// The staged byte slice is zeroed after the write: no paste history is kept.
 func (m *AppModel) pasteClipboard(sh *shellrunner.EmbeddedShell) (tea.Model, tea.Cmd) {
 	text := shellrunner.ReadClipboardText()
 	if strings.TrimSpace(text) == "" {
 		return m, m.setToast("Clipboard is empty", false, 2*time.Second)
 	}
-	sh.WriteInput([]byte(text))
-	log.Printf("[app] pasted %d chars from clipboard into embedded terminal on host %q", len([]rune(text)), m.ActiveHost)
+	if clipboard.LooksLikeSecret(text) {
+		// Secret-shaped content: confirm before pasting into an interactive
+		// shell. The keyboard is owned by the prompt until resolved.
+		m.pasteWarnText = text
+		m.pasteWarnShell = sh
+		return m, m.setToast("Clipboard content looks like a secret — resolve the prompt below to paste", true, 8*time.Second)
+	}
+	m.writePasteToShell(sh, text)
 	return m, m.setToast("Pasted from clipboard", false, 2*time.Second)
+}
+
+// writePasteToShell stages text into a wipeable buffer, writes it to the
+// shell's PTY and zeroes the buffer — paste bytes are never retained.
+func (m *AppModel) writePasteToShell(sh *shellrunner.EmbeddedShell, text string) {
+	buf := []byte(text)
+	sh.WriteInput(buf)
+	memzero.Bytes(buf)
+	log.Printf("[app] pasted %d chars from clipboard into embedded terminal on host %q", len([]rune(text)), m.ActiveHost)
+}
+
+// pasteWarnKey handles the keyboard while the secret-paste confirmation is
+// pending: y/Enter pastes, n/Esc cancels; every other key is swallowed so a
+// stray keystroke can neither paste nor reach the shell.
+func (m *AppModel) pasteWarnKey(msg tea.KeyMsg) (tea.Cmd, bool) {
+	if m.pasteWarnText == "" {
+		return nil, false
+	}
+	switch msg.String() {
+	case "y", "Y", "enter":
+		text := m.pasteWarnText
+		sh := m.pasteWarnShell
+		m.pasteWarnText = ""
+		m.pasteWarnShell = nil
+		if sh != nil && !sh.Exited() {
+			m.writePasteToShell(sh, text)
+			return m.setToast("Pasted from clipboard", false, 2*time.Second), true
+		}
+		return m.setToast("Paste cancelled: terminal is gone", true, 3*time.Second), true
+	case "n", "N", "esc":
+		m.pasteWarnText = ""
+		m.pasteWarnShell = nil
+		return m.setToast("Paste cancelled — secret-looking clipboard content not pasted", false, 3*time.Second), true
+	}
+	// Swallow everything else while the prompt is up.
+	return nil, true
 }
 
 // openEmbeddedShell starts (or re-focuses) an in-TUI interactive shell for the
@@ -1508,6 +1569,16 @@ func (m *AppModel) View() string {
 		}
 	}
 	b.WriteString("\n")
+
+	// Secret-paste confirmation banner: shown while clipboard content that
+	// looks like a secret awaits confirmation (y/Enter to paste, n/Esc to
+	// cancel). Rendered above the footer so the terminal content stays
+	// visible underneath.
+	if m.pasteWarnText != "" {
+		b.WriteString(theme.ToastWarnStyle.Width(m.Width).Render(
+			"⚠ Pasted content looks like a secret — y/Enter: paste anyway • n/Esc: cancel"))
+		b.WriteString("\n")
+	}
 
 	// Footer Bar
 	footer := m.renderFooter()

@@ -19,10 +19,9 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
-	"github.com/atotto/clipboard"
-	"github.com/aymanbagabas/go-osc52/v2"
-
+	"stui/internal/auth/memzero"
 	"stui/internal/bundle"
+	"stui/internal/clipboard"
 )
 
 // SSHKey represents a discovered or managed SSH key and identity.
@@ -354,6 +353,9 @@ func ParsePrivateKeyFile(privPath string) (*SSHKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Memory hygiene: the file contents are key material — zero the in-process
+	// copy as soon as parsing is done (error paths included).
+	defer memzero.Bytes(data)
 
 	fi, _ := os.Stat(privPath)
 	modTime := time.Time{}
@@ -505,8 +507,14 @@ func generateEd25519Key(opts KeyGenOptions, privPath, pubPath string) (*SSHKey, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal private key: %w", err)
 	}
+	// Memory hygiene: wipe the PEM encoding of the private key once written.
+	pemData := pem.EncodeToMemory(privBlock)
+	defer func() {
+		memzero.Bytes(privBlock.Bytes)
+		memzero.Bytes(pemData)
+	}()
 
-	if err := os.WriteFile(privPath, pem.EncodeToMemory(privBlock), 0600); err != nil {
+	if err := os.WriteFile(privPath, pemData, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write private key to %q: %w", privPath, err)
 	}
 
@@ -554,8 +562,14 @@ func generateRSAKey(opts KeyGenOptions, privPath, pubPath string) (*SSHKey, erro
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal rsa private key: %w", err)
 	}
+	// Memory hygiene: wipe the PEM encoding of the private key once written.
+	pemData := pem.EncodeToMemory(privBlock)
+	defer func() {
+		memzero.Bytes(privBlock.Bytes)
+		memzero.Bytes(pemData)
+	}()
 
-	if err := os.WriteFile(privPath, pem.EncodeToMemory(privBlock), 0600); err != nil {
+	if err := os.WriteFile(privPath, pemData, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write rsa private key to %q: %w", privPath, err)
 	}
 
@@ -609,8 +623,14 @@ func generateECDSAKey(opts KeyGenOptions, privPath, pubPath string) (*SSHKey, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal ecdsa private key: %w", err)
 	}
+	// Memory hygiene: wipe the PEM encoding of the private key once written.
+	pemData := pem.EncodeToMemory(privBlock)
+	defer func() {
+		memzero.Bytes(privBlock.Bytes)
+		memzero.Bytes(pemData)
+	}()
 
-	if err := os.WriteFile(privPath, pem.EncodeToMemory(privBlock), 0600); err != nil {
+	if err := os.WriteFile(privPath, pemData, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write ecdsa private key to %q: %w", privPath, err)
 	}
 
@@ -719,10 +739,18 @@ func resolveBinaryAndEnv(binaryName string, bundleBinDir string) (string, []stri
 func generateWithSSHKeygen(opts KeyGenOptions, privPath, pubPath, bundleBinDir string) (*SSHKey, error) {
 	binary, env := resolveBinaryAndEnv("ssh-keygen", bundleBinDir)
 
+	// Memory hygiene: hold the passphrase in a wipeable buffer for the duration
+	// of the call. (Limitation: exec.Cmd args are immutable Go strings, so a
+	// copy unavoidably lives in the argv while ssh-keygen runs — and argv is
+	// world-readable via ps. ssh-keygen has no passphrase env/pipe option;
+	// interactive prompting is the only argv-free path.)
+	pass := memzero.NewSecureBufferFromString(opts.Passphrase)
+	defer pass.Destroy()
+
 	args := []string{
 		"-t", opts.Type,
 		"-f", privPath,
-		"-N", opts.Passphrase,
+		"-N", pass.String(),
 	}
 
 	if opts.Bits > 0 && (opts.Type == "rsa" || opts.Type == "ecdsa") {
@@ -820,10 +848,15 @@ func BuildKeyGenShellCmd(opts KeyGenOptions, bundleBinDir string) (*exec.Cmd, er
 	binary, env := resolveBinaryAndEnv("ssh-keygen", bundleBinDir)
 	b := resolveBundle(bundleBinDir)
 
+	// Memory hygiene: wipeable copy of the passphrase for building argv (see
+	// generateWithSSHKeygen for the argv-immutability limitation).
+	pass := memzero.NewSecureBufferFromString(opts.Passphrase)
+	defer pass.Destroy()
+
 	args := []string{
 		"-t", opts.Type,
 		"-f", privPath,
-		"-N", opts.Passphrase,
+		"-N", pass.String(),
 	}
 
 	if opts.Comment != "" {
@@ -893,6 +926,11 @@ func ImportResidentKeys(targetDir string, passphrase string, provider string, bu
 	binary, env := resolveBinaryAndEnv("ssh-keygen", bundleBinDir)
 	b := resolveBundle(bundleBinDir)
 
+	// Memory hygiene: wipeable copy of the passphrase for building the
+	// ssh-keygen -K argv (see generateWithSSHKeygen for the limitation note).
+	pass := memzero.NewSecureBufferFromString(passphrase)
+	defer pass.Destroy()
+
 	if provider == "" && b == nil {
 		fidoLibs := FindStandardFIDOProviders()
 		if len(fidoLibs) > 0 {
@@ -912,11 +950,7 @@ func ImportResidentKeys(targetDir string, passphrase string, provider string, bu
 			args = append(args, "-t", t)
 		}
 		args = append(args, "-K")
-		if passphrase != "" {
-			args = append(args, "-N", passphrase)
-		} else {
-			args = append(args, "-N", "")
-		}
+		args = append(args, "-N", pass.String())
 		if provider != "" {
 			args = append(args, "-w", provider)
 		}
@@ -1366,29 +1400,15 @@ func GetPublicKeyForInsertion(key SSHKey) string {
 	return ""
 }
 
-// CopyToClipboard copies the given text to the clipboard using native system clipboard tools
-// and emits terminal OSC 52 sequences for remote/SSH/terminal multiplexer clipboard support.
+// CopyToClipboard copies the given text to the clipboard using native system
+// clipboard tools and emits terminal OSC 52 sequences, delegating to the
+// shared clipboard package. Content is classified automatically: public keys
+// and fingerprints are plain copies; anything that looks like private key
+// material or an embedded credential auto-clears after the sensitive TTL.
 func CopyToClipboard(text string) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return fmt.Errorf("no public key content to copy")
+		return fmt.Errorf("no key content to copy")
 	}
-
-	// 1. Emit OSC 52 sequence to os.Stderr for terminal / SSH / tmux integration
-	oscSeq := osc52.New(text)
-	if os.Getenv("TMUX") != "" {
-		_, _ = oscSeq.Tmux().WriteTo(os.Stderr)
-	} else if strings.HasPrefix(os.Getenv("TERM"), "screen") {
-		_, _ = oscSeq.Screen().WriteTo(os.Stderr)
-	} else {
-		_, _ = oscSeq.WriteTo(os.Stderr)
-	}
-
-	// 2. Try native system clipboard (pbcopy on macOS, wl-copy/xclip on Linux, Windows API)
-	clipErr := clipboard.WriteAll(text)
-	if clipErr != nil {
-		log.Printf("[sshkey] Native clipboard write returned: %v (OSC 52 sequence was also sent)", clipErr)
-	}
-
-	return nil
+	return clipboard.Copy(text)
 }

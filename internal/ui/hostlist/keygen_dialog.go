@@ -160,6 +160,11 @@ func (d *KeyGenDialog) Update(msg tea.Msg) (bool, *sshkey.KeyGenOptions, tea.Cmd
 				Resident:       d.isFIDOType() && d.Resident,
 				VerifyRequired: d.isFIDOType() && d.VerifyRequired,
 			}
+			// Memory hygiene: release the passphrase from the text input as
+			// soon as it has been handed to the options (the dialog is closed
+			// right after; the bubbles input keeps no other copies once the
+			// value is replaced).
+			d.PassInput.SetValue("")
 			return true, opts, nil
 		}
 	}

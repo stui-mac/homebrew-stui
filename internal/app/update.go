@@ -707,6 +707,10 @@ func (m *AppModel) handleGenerateKeyMsg(msg hostlist.GenerateKeyMsg) ([]tea.Cmd,
 	log.Printf("[app] Generating SSH key (type=%s, file=%s)", msg.Options.Type, msg.Options.Filename)
 	bundleRoot := m.bundlePath()
 	var cmds []tea.Cmd
+	// Memory hygiene: drop the reference to the passphrase as soon as the
+	// generation has been dispatched (Go strings are immutable; this only
+	// releases stui's own copy of the reference, hence best-effort).
+	defer func() { msg.Options.Passphrase = "" }()
 
 	if sshkey.IsFIDOKeyType(msg.Options.Type) {
 		cmd, buildErr := sshkey.BuildKeyGenShellCmd(msg.Options, bundleRoot)
@@ -763,6 +767,8 @@ func (m *AppModel) handleImportYubiKeyFinishedMsg(msg ImportYubiKeyFinishedMsg) 
 func (m *AppModel) handleKeyGenFinishedMsg(msg KeyGenFinishedMsg) []tea.Cmd {
 	var cmds []tea.Cmd
 	log.Printf("[app] Interactive security key generation finished (err=%v)", msg.Err)
+	// Memory hygiene: release the passphrase reference carried by the message.
+	msg.Options.Passphrase = ""
 	cmds = append(cmds, m.HostList.ReloadKeysCmd())
 	if msg.Err != nil {
 		cmds = append(cmds, m.setToast(fmt.Sprintf("Security key generation failed: %v", msg.Err), true, 5*time.Second))
@@ -1240,6 +1246,11 @@ func (m *AppModel) sessionHubDashboardVisible() bool {
 // fully consumed (early return); unconsumed keys fall through to screen
 // delegation so sub-models can see them.
 func (m *AppModel) handleKeyMsg(msg tea.KeyMsg) (tea.Cmd, bool) {
+	// While a secret-paste confirmation is pending it owns the keyboard:
+	// nothing reaches the embedded terminal or the global shortcuts.
+	if cmd, handled := m.pasteWarnKey(msg); handled {
+		return cmd, true
+	}
 	// While the "new tmux session" name dialog is open it owns all
 	// keyboard input — nothing reaches the embedded terminal or the
 	// global shortcuts.

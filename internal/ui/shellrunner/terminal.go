@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
 
-	"github.com/atotto/clipboard"
-	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	tea "github.com/charmbracelet/bubbletea"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -20,6 +17,7 @@ import (
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 
+	"stui/internal/clipboard"
 	"stui/internal/ssh/master"
 	"stui/internal/ssh/shell"
 )
@@ -670,39 +668,18 @@ func (t *EmbeddedTerminal) highlightSelection(buf uv.ScreenBuffer) {
 	}
 }
 
-// CopyTextToClipboard copies text to the local system clipboard, mirroring
-// the strategy used elsewhere in stui: an OSC 52 sequence is emitted for
-// tmux/screen integration and the native clipboard (pbcopy, xclip, ...) is
-// written as well. Either success path is enough; failures are only logged.
+// CopyTextToClipboard copies text to the local system clipboard (system
+// clipboard + OSC 52), delegating to the shared clipboard package so all
+// copy policy (sensitive auto-clear, OSC 52 emission) lives in one place.
+// Mouse-selection copies are normal content: no auto-clear.
 func CopyTextToClipboard(text string) error {
-	if strings.TrimSpace(text) == "" {
-		return errors.New("nothing to copy")
-	}
-
-	oscSeq := osc52.New(text)
-	if os.Getenv("TMUX") != "" {
-		_, _ = oscSeq.Tmux().WriteTo(os.Stderr)
-	} else if strings.HasPrefix(os.Getenv("TERM"), "screen") {
-		_, _ = oscSeq.Screen().WriteTo(os.Stderr)
-	} else {
-		_, _ = oscSeq.WriteTo(os.Stderr)
-	}
-
-	if err := clipboard.WriteAll(text); err != nil {
-		log.Printf("[shellrunner] Native clipboard write returned: %v (OSC 52 sequence was also sent)", err)
-	}
-	return nil
+	return clipboard.CopyNormal(text)
 }
 
 // ReadClipboardText returns the current system clipboard contents, or "" when
 // the clipboard is unavailable or empty.
 func ReadClipboardText() string {
-	text, err := clipboard.ReadAll()
-	if err != nil {
-		log.Printf("[shellrunner] Clipboard read failed: %v", err)
-		return ""
-	}
-	return text
+	return clipboard.Read()
 }
 
 // Resize updates both the PTY window size and the emulator dimensions.

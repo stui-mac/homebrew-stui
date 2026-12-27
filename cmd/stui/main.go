@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"stui/internal/app"
+	"stui/internal/logredact"
 	"stui/internal/sshconfig"
 )
 
@@ -48,11 +49,15 @@ func main() {
 
 	configPath := sshconfig.DefaultConfigPath()
 
-	// Setup debug logging if requested
+	// Setup debug logging if requested. All debug output passes through a
+	// redaction writer: stui-debug.log must never contain secrets (passphrases,
+	// key material, tokens) even with -debug on. Redaction is always on; there
+	// is no opt-out (see TASK-secrets-hygiene.md Part 3).
 	if debugLog {
 		f, err := tea.LogToFile("stui-debug.log", "stui")
 		if err == nil {
 			defer f.Close()
+			log.SetOutput(logredact.NewWriter(f))
 			log.Printf("stui started (version=%s, configPath=%q, bundlePath=%q)", Version, configPath, bundlePath)
 		} else {
 			fmt.Fprintf(os.Stderr, "Warning: failed to initialize debug log: %v\n", err)
