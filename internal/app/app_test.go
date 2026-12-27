@@ -219,10 +219,15 @@ func TestAppModel_ScreenTransitions(t *testing.T) {
 		t.Errorf("expected toast 'Connected to prod-server', got %q", app.ToastMessage)
 	}
 
-	// 3. BackToHostListMsg returns to ScreenHostList
+	// 3. BackToHostListMsg returns to ScreenHostList on the Hosts tab,
+	// even when the Keys tab was the last management tab active.
+	app.HostList.SetActiveTab(hostlist.TabKeys)
 	_, _ = app.Update(sessionhub.BackToHostListMsg{})
 	if app.ActiveScreen != ScreenHostList {
 		t.Fatalf("expected ScreenHostList after BackToHostListMsg, got %d", app.ActiveScreen)
+	}
+	if app.HostList.ActiveTab() != hostlist.TabHosts {
+		t.Fatalf("expected Hosts tab after BackToHostListMsg, got %d", app.HostList.ActiveTab())
 	}
 
 	// 4. SFTP close returns to ScreenSessionHub

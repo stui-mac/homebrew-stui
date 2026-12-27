@@ -1132,6 +1132,11 @@ func (m *AppModel) handleSwitchToSSHPaneMsg(msg sftpview.SwitchToSSHPaneMsg) []t
 func (m *AppModel) handleBackToHostListMsg() []tea.Cmd {
 	log.Printf("[app] Returning to host list view")
 	m.ActiveScreen = ScreenHostList
+	// Land on the Hosts tab explicitly: without this the host list would
+	// keep whichever management tab (e.g. Keys) was active before the SSH
+	// session was opened, so "q" on the SSH tab sometimes surfaced Keys.
+	m.HostList.SetActiveTab(hostlist.TabHosts)
+	m.ActiveTabType = TabTypeHosts
 	m.Footer.SetState(helpfooter.ScreenHostList)
 	return nil
 }
