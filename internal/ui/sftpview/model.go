@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/pkg/sftp"
 
+	"stui/internal/prefs"
 	sftpclient "stui/internal/sftp/client"
 	"stui/internal/sftp/transfer"
 )
@@ -51,6 +52,24 @@ type Model struct {
 	toastMsg     string
 	toastIsError bool
 	toastExpiry  time.Time
+
+	// prefs holds the persisted user settings (editor choice, ...). Loaded
+	// lazily via getPrefs when the app does not inject one.
+	prefs *prefs.Prefs
+
+	// Editor picker modal state.
+	editorChoices    []prefs.Editor
+	editorPickCursor int
+	// pendingEdit is the remote path waiting on an editor pick ("" when the
+	// picker only changes the stored preference).
+	pendingEdit string
+
+	// Edit-session state: editDir tracks the active temp dir so a disconnect
+	// can log where any unsaved copy lives.
+	editDir string
+
+	// pendingOp holds a copy/move awaiting overwrite confirmation.
+	pendingOp *pendingFileOp
 
 	err error
 }
@@ -170,7 +189,6 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			if msg.Err == nil {
 				m.localPane.CurrentPath = msg.Path
 				m.localPane.Items = msg.Items
-				m.localPane.ClearSelection()
 				if m.localPane.Cursor >= len(msg.Items) {
 					m.localPane.Cursor = 0
 				}
@@ -184,7 +202,6 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			if msg.Err == nil {
 				m.remotePane.CurrentPath = msg.Path
 				m.remotePane.Items = msg.Items
-				m.remotePane.ClearSelection()
 				if m.remotePane.Cursor >= len(msg.Items) {
 					m.remotePane.Cursor = 0
 				}
@@ -209,10 +226,35 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		} else {
 			m.setToast(fmt.Sprintf("%s succeeded", msg.Op), false)
 		}
+		// Marks may reference stale paths after the op (especially moves);
+		// drop them together with the refreshed listing.
+		m.getPane(msg.Pane).ClearSelection()
 		cmds = append(cmds, m.loadDirCmd(msg.Pane, m.getPane(msg.Pane).CurrentPath))
 
 	case ShowToastMsg:
 		m.setToast(msg.Message, msg.IsError)
+
+	case editPreparedMsg:
+		if msg.err != nil {
+			m.editDir = ""
+			m.setToast(fmt.Sprintf("Edit failed: %v", msg.err), true)
+			break
+		}
+		m.editDir = msg.dir
+		ed, ok := prefs.FindEditor(m.getPrefs().Editor, prefs.Detect())
+		if !ok {
+			m.editDir = ""
+			m.setToast("No terminal editor found on PATH", true)
+			break
+		}
+		return m, m.launchEditorCmd(ed, msg)
+
+	case editFinishedMsg:
+		return m.finishEdit(msg)
+
+	case editUploadedMsg:
+		m.setToast(fmt.Sprintf("Uploaded %s", path.Base(msg.remotePath)), false)
+		cmds = append(cmds, m.loadDirCmd(PaneRemote, m.remotePane.CurrentPath))
 
 	case tea.KeyMsg:
 		if m.modal != ModalNone {
@@ -343,6 +385,32 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.modal = ModalDeleteConfirm
 		return m, nil
 
+	case "c":
+		// Copy selected (or cursor) items into the current directory.
+		items := m.ActivePane().SelectedItems()
+		if len(items) == 0 {
+			return m, nil
+		}
+		return m, m.prepareFileOp(opCopy, m.activePane, items, m.ActivePane().CurrentPath)
+
+	case "v":
+		// Move selected (or cursor) items into the current directory.
+		items := m.ActivePane().SelectedItems()
+		if len(items) == 0 {
+			return m, nil
+		}
+		return m, m.prepareFileOp(opMove, m.activePane, items, m.ActivePane().CurrentPath)
+
+	case "e":
+		// Edit a remote file in the user's terminal editor.
+		return m, m.beginEdit()
+
+	case "E":
+		// Change the stored editor preference without editing a file.
+		p := m.getPrefs()
+		m.openEditorPick(prefs.Detect(), p.Editor, "")
+		return m, nil
+
 	case "m":
 		// Permissions / chmod modal
 		cur := m.ActivePane().CurrentItem()
@@ -420,6 +488,12 @@ func (m Model) handleModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	if m.modal == ModalQueue {
 		return m.handleQueueKey(msg)
 	}
+	if m.modal == ModalEditorPick {
+		return m.handleEditorPickKey(msg)
+	}
+	if m.modal == ModalConfirmOverwrite {
+		return m.handleOverwriteKey(msg)
+	}
 
 	switch msg.String() {
 	case "esc":
@@ -472,6 +546,12 @@ func (m Model) handleModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.modal = ModalNone
 			return m, m.deleteSelectedCmd(m.activePane)
 		}
+		if m.modal == ModalConfirmOverwrite && m.pendingOp != nil {
+			op := m.pendingOp
+			m.pendingOp = nil
+			m.modal = ModalNone
+			return m, m.fileOpCmd(op.pane, op.kind, op.items, op.destDir)
+		}
 
 	case "n", "N":
 		if m.modal == ModalDeleteConfirm {
@@ -504,6 +584,94 @@ func (m *Model) getPane(p PaneType) *PaneState {
 		return &m.localPane
 	}
 	return &m.remotePane
+}
+
+// getPrefs returns the persisted preferences, loading them from disk on
+// first use if the app did not inject a store. Load never fails (defaults on
+// any problem), so the result is always usable.
+func (m *Model) getPrefs() *prefs.Prefs {
+	if m.prefs == nil {
+		m.prefs = prefs.Load()
+	}
+	return m.prefs
+}
+
+// SetPrefs injects the app-level preferences store (loaded once at startup).
+func (m *Model) SetPrefs(p *prefs.Prefs) {
+	m.prefs = p
+}
+
+// handleEditorPickKey routes keys while the editor picker modal is open.
+func (m Model) handleEditorPickKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.modal = ModalNone
+		m.pendingEdit = ""
+		if len(m.editorChoices) == 0 {
+			m.setToast("No editor configured", true)
+		}
+		return m, nil
+
+	case "up", "k":
+		if m.editorPickCursor > 0 {
+			m.editorPickCursor--
+		}
+		return m, nil
+
+	case "down", "j":
+		if m.editorPickCursor < len(m.editorChoices)-1 {
+			m.editorPickCursor++
+		}
+		return m, nil
+
+	case "enter":
+		if m.editorPickCursor < 0 || m.editorPickCursor >= len(m.editorChoices) {
+			m.modal = ModalNone
+			m.pendingEdit = ""
+			return m, nil
+		}
+		ed := m.editorChoices[m.editorPickCursor]
+		m.saveEditorPreference(ed)
+		m.modal = ModalNone
+
+		pending := m.pendingEdit
+		m.pendingEdit = ""
+		if pending == "" {
+			return m, nil
+		}
+
+		// Continue the deferred edit with the freshly chosen editor.
+		cur := m.remotePane.CurrentItem()
+		if cur == nil || cur.IsDir || cur.Size > maxEditSize {
+			m.setToast("Cannot edit the selected item", true)
+			return m, nil
+		}
+		item := *cur
+		return m, m.prepareEditCmd(ed, &item)
+	}
+	return m, nil
+}
+
+// handleOverwriteKey routes keys while the copy/move overwrite confirmation
+// modal is open.
+func (m Model) handleOverwriteKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y":
+		op := m.pendingOp
+		m.pendingOp = nil
+		m.modal = ModalNone
+		if op == nil {
+			return m, nil
+		}
+		return m, m.fileOpCmd(op.pane, op.kind, op.items, op.destDir)
+
+	case "n", "N", "esc":
+		m.pendingOp = nil
+		m.modal = ModalNone
+		m.setToast("Cancelled", false)
+		return m, nil
+	}
+	return m, nil
 }
 
 func (m *Model) setToast(msg string, isError bool) {
@@ -698,6 +866,7 @@ func pluralS(n int) string {
 // TerminateTransfers cancels any in-flight transfers and stops the manager.
 // It is called when the SFTP session is torn down.
 func (m *Model) TerminateTransfers() {
+	m.logEditDirOnDisconnect()
 	if m.transferMgr != nil {
 		m.transferMgr.Close()
 	}
@@ -792,7 +961,7 @@ func (m *Model) HandleClick(x, y int) (tea.Cmd, bool) {
 		if _, ok := pane.Selected[item.Path]; ok {
 			delete(pane.Selected, item.Path)
 		} else {
-			pane.Selected[item.Path] = struct{}{}
+			pane.Selected[item.Path] = item
 		}
 		return nil, true
 	}

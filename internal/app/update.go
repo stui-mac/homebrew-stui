@@ -1069,6 +1069,9 @@ func (m *AppModel) handleSFTPClientReadyMsg(msg SFTPClientReadyMsg) []tea.Cmd {
 	}
 	sess.SFTPClient = msg.Client
 	sess.SFTPView = sftpview.New(msg.Client.Client, msg.Host, "", "", m.Width, m.contentHeight())
+	if m.Prefs != nil {
+		sess.SFTPView.SetPrefs(m.Prefs)
+	}
 	sess.HasSFTP = true
 	sess.LastScreen = ScreenSFTP
 

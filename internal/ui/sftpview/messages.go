@@ -1,6 +1,8 @@
 package sftpview
 
 import (
+	"time"
+
 	"stui/internal/sftp/transfer"
 )
 
@@ -33,6 +35,30 @@ type TransferProgressMsg struct {
 type TransferDoneMsg struct {
 	Job *transfer.TransferJob
 	Err error
+}
+
+// editPreparedMsg is emitted once the remote file for a remote edit has been
+// downloaded into a temp directory; the model then hands the terminal to the
+// editor via tea.ExecProcess.
+type editPreparedMsg struct {
+	remotePath string // remote path being edited
+	localPath  string // path of the downloaded temp copy
+	dir        string // temp directory holding localPath
+	origSize   int64  // size of the remote file at download time
+	origMod    time.Time
+	err        error
+}
+
+// editFinishedMsg is emitted when the editor process exits. exitErr is the
+// error reported by the process runner (nil on clean exit); the model uses
+// it to decide whether to upload the temp copy back.
+type editFinishedMsg struct {
+	remotePath string
+	localPath  string
+	dir        string
+	origSize   int64
+	origMod    time.Time
+	exitErr    error
 }
 
 // FileOpDoneMsg is delivered when a file operation (create dir, rename, delete, chmod) completes.

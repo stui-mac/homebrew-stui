@@ -107,6 +107,9 @@ type KeyMap struct {
 	SFTPDelete key.Binding
 	SFTPChmod  key.Binding
 	SFTPChown  key.Binding
+	SFTPCopy   key.Binding
+	SFTPMove   key.Binding
+	SFTPEdit   key.Binding
 	SFTPClose  key.Binding
 
 	// SFTP refresh (re-list both panes)
@@ -186,6 +189,9 @@ func DefaultKeyMap() KeyMap {
 		SFTPDelete: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
 		SFTPChmod:  key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "chmod")),
 		SFTPChown:  key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "chown")),
+		SFTPCopy:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy here")),
+		SFTPMove:   key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "move here")),
+		SFTPEdit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		SFTPClose:  key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
 
 		SFTPRefresh: key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "refresh (ls)")),
@@ -375,7 +381,7 @@ func (m Model) ShortHelp() []key.Binding {
 		bindings = append(bindings, m.keys.OpenForwards, m.keys.Disconnect, m.keys.BackToList, m.keys.NextAction, m.keys.Help)
 		return m.ordered(bindings...)
 	case ScreenSFTP:
-		return m.ordered(m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPQueue, m.keys.SFTPClose)
+		return m.ordered(m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh, m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPCopy, m.keys.SFTPMove, m.keys.SFTPEdit, m.keys.SFTPQueue, m.keys.SFTPClose)
 	case ScreenShell:
 		// No Help binding: while the shell is focused every key except F12
 		// is forwarded to the PTY, so "h" never reaches the help toggle.
@@ -506,7 +512,7 @@ func (m Model) FullHelp() [][]key.Binding {
 	case ScreenSFTP:
 		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.SwitchPane, m.keys.SFTPMark, m.keys.SFTPUpload, m.keys.SFTPDown, m.keys.SFTPRefresh},
-			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPQueue, m.keys.SFTPClose},
+			{m.keys.SFTPNewDir, m.keys.SFTPRename, m.keys.SFTPDelete, m.keys.SFTPChmod, m.keys.SFTPChown, m.keys.SFTPCopy, m.keys.SFTPMove, m.keys.SFTPEdit, m.keys.SFTPQueue, m.keys.SFTPClose},
 		})
 	case ScreenShell:
 		return m.keys.orderedRows([][]key.Binding{

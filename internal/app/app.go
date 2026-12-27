@@ -19,6 +19,7 @@ import (
 	"stui/internal/auth/memzero"
 	"stui/internal/bundle"
 	"stui/internal/clipboard"
+	"stui/internal/prefs"
 	sftpclient "stui/internal/sftp/client"
 	"stui/internal/ssh/forward"
 	"stui/internal/ssh/master"
@@ -74,6 +75,10 @@ type AppModel struct {
 	// Background Services
 	MasterManager *master.Manager
 	Bundle        *bundle.Bundle
+
+	// Prefs holds the persisted user settings (editor choice, ...), loaded
+	// once at startup and shared with views that need them.
+	Prefs *prefs.Prefs
 
 	// Notifications
 	ToastMessage string
@@ -184,6 +189,26 @@ func New(cfg AppConfig) *AppModel {
 	footerModel := helpfooter.New(w)
 	contentH := contentHeightFor(h, footerModel.Height())
 
+	// The -editor/-e flag overrides the persisted editor preference: the
+	// value replaces whatever is saved and is written back to disk right
+	// away. An unknown id is still stored — the SFTP editor picker falls
+	// back gracefully if it never matches an installed editor.
+	userPrefs := prefs.Load()
+	editorWarn := ""
+	if cfg.Editor != "" {
+		userPrefs.Editor = cfg.Editor
+		if _, ok := prefs.FindEditor(cfg.Editor, prefs.Detect()); !ok {
+			log.Printf("[app] -editor %q does not match any known editor on PATH", cfg.Editor)
+			editorWarn = fmt.Sprintf("Editor %q not found on PATH", cfg.Editor)
+		}
+		if err := userPrefs.Save(); err != nil {
+			log.Printf("[app] failed to persist -editor override: %v", err)
+			editorWarn = fmt.Sprintf("Could not save editor preference: %v", err)
+		} else {
+			log.Printf("[app] editor preference set to %q via -editor flag", cfg.Editor)
+		}
+	}
+
 	dummyHost := sshconfig.HostEntry{Alias: "stui"}
 	app := &AppModel{
 		Config:         cfg,
@@ -200,8 +225,13 @@ func New(cfg AppConfig) *AppModel {
 		MasterManager:  master.NewManager(b),
 		ForwardMgr:     forward.NewManager(),
 		Bundle:         b,
+		Prefs:          userPrefs,
 	}
 	app.HostList.SetWarnings(warnings)
+
+	if editorWarn != "" {
+		app.startupToast = editorWarn
+	}
 
 	if loadErr != nil {
 		// LoadConfig creates a missing config file, so any error here means

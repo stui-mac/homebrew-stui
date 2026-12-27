@@ -253,6 +253,41 @@ func (m Model) renderModalOverlay(background string) string {
 		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\nuser, user:group, :group (ids or names)  •  [Enter] Apply  [Esc] Cancel")
 		modalContent = modalBoxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, title, input, hint))
 
+	case ModalEditorPick:
+		title := modalTitleStyle.Render("Choose Editor")
+		var lines []string
+		if len(m.editorChoices) == 0 {
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("No terminal editors found on PATH"))
+		}
+		for i, ed := range m.editorChoices {
+			mark := "  "
+			style := lipgloss.NewStyle().Foreground(lipgloss.Color("#E0E0E0"))
+			if i == m.editorPickCursor {
+				mark = "> "
+				style = queueCursorRowStyle
+			}
+			lines = append(lines, style.Render(mark+ed.Label))
+		}
+		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\n[Enter] Select  [Esc] Cancel")
+		modalContent = modalBoxStyle.Render(lipgloss.JoinVertical(lipgloss.Left, append([]string{title}, lines...)...) + hint)
+
+	case ModalConfirmOverwrite:
+		title := modalTitleStyle.Foreground(lipgloss.Color("#FF8700")).Render("Confirm Overwrite")
+		var body string
+		if m.pendingOp != nil && len(m.pendingOp.items) > 0 {
+			verb := "Copy over"
+			if m.pendingOp.kind == opMove {
+				verb = "Move over"
+			}
+			body = fmt.Sprintf("%s %q at the destination?", verb, m.pendingOp.items[0].Name)
+		} else {
+			body = "Overwrite the existing destination?"
+		}
+		hint := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render("\n[y] Yes, Overwrite  [n/Esc] Cancel")
+		modalContent = modalBoxStyle.BorderForeground(lipgloss.Color("#FF8700")).Render(
+			lipgloss.JoinVertical(lipgloss.Left, title, body, hint),
+		)
+
 	case ModalQueue:
 		return m.renderQueueOverlay()
 	}

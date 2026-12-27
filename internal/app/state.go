@@ -29,6 +29,9 @@ type AppConfig struct {
 	Version    string
 	Debug      bool
 	TargetHost string
+	// Editor overrides the persisted editor preference at startup (the
+	// -editor/-e command-line flag); empty means "keep whatever is saved".
+	Editor string
 }
 
 // ServerSession holds all session, model, and client states for a connected host.

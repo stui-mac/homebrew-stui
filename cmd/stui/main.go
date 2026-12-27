@@ -25,12 +25,15 @@ func main() {
 	var (
 		showVersion bool
 		debugLog    bool
+		editorFlag  string
 	)
 
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.BoolVar(&showVersion, "v", false, "Print version information and exit (shorthand)")
 	flag.BoolVar(&debugLog, "debug", false, "Enable debug logging to stui-debug.log")
 	flag.BoolVar(&debugLog, "d", false, "Enable debug logging (shorthand)")
+	flag.StringVar(&editorFlag, "editor", "", "Set or overwrite the SFTP editor preference (e.g. nvim, vim, nano)")
+	flag.StringVar(&editorFlag, "e", "", "Set or overwrite the SFTP editor preference (shorthand)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [host]\n\n", os.Args[0])
@@ -86,6 +89,7 @@ func main() {
 		Version:    Version,
 		Debug:      debugLog,
 		TargetHost: targetHost,
+		Editor:     editorFlag,
 	}
 
 	appModel := app.New(cfg)

@@ -34,6 +34,8 @@ const (
 	ModalChown
 	ModalError
 	ModalQueue
+	ModalEditorPick
+	ModalConfirmOverwrite
 )
 
 // FileItem represents an entry in the file browser pane.
@@ -55,9 +57,12 @@ type PaneState struct {
 	Items        []FileItem
 	Cursor       int
 	ScrollOffset int
-	Selected     map[string]struct{} // Path -> struct{}
-	Loading      bool
-	Err          error
+	// Selected maps marked paths to the FileItem as it appeared when marked.
+	// Marks survive directory navigation so items marked in a parent
+	// directory can be copied/moved into the current directory.
+	Selected map[string]FileItem
+	Loading  bool
+	Err      error
 }
 
 // NewPaneState initializes a PaneState for a given pane type and starting path.
@@ -67,20 +72,33 @@ func NewPaneState(pType PaneType, startPath string) PaneState {
 		CurrentPath: startPath,
 		Items:       nil,
 		Cursor:      0,
-		Selected:    make(map[string]struct{}),
+		Selected:    make(map[string]FileItem),
 		Loading:     false,
 	}
 }
 
 // SelectedItems returns the list of marked FileItem entries, or if none marked, the item under cursor (if valid).
+//
+// Marks made in the current directory listing come first; marks made in other
+// directories (kept in Selected from earlier navigation) are appended, so a
+// file marked in a parent directory can still be copied or moved after
+// navigating into the destination directory.
 func (ps *PaneState) SelectedItems() []FileItem {
 	if len(ps.Selected) > 0 {
 		var res []FileItem
+		inListing := make(map[string]struct{}, len(ps.Items))
 		for _, item := range ps.Items {
+			inListing[item.Path] = struct{}{}
 			if item.IsParent {
 				continue
 			}
-			if _, ok := ps.Selected[item.Path]; ok {
+			if marked, ok := ps.Selected[item.Path]; ok {
+				res = append(res, marked)
+			}
+		}
+		// Append marks from directories not shown in the current listing.
+		for p, item := range ps.Selected {
+			if _, ok := inListing[p]; !ok {
 				res = append(res, item)
 			}
 		}
@@ -114,13 +132,13 @@ func (ps *PaneState) ToggleSelect() {
 	if _, ok := ps.Selected[cur.Path]; ok {
 		delete(ps.Selected, cur.Path)
 	} else {
-		ps.Selected[cur.Path] = struct{}{}
+		ps.Selected[cur.Path] = *cur
 	}
 }
 
 // ClearSelection unmarks all items in the pane.
 func (ps *PaneState) ClearSelection() {
-	ps.Selected = make(map[string]struct{})
+	ps.Selected = make(map[string]FileItem)
 }
 
 // SelectAll marks all items in the current pane (except "..").
@@ -129,10 +147,10 @@ func (ps *PaneState) SelectAll() {
 		ps.ClearSelection()
 		return
 	}
-	ps.Selected = make(map[string]struct{})
+	ps.Selected = make(map[string]FileItem)
 	for _, item := range ps.Items {
 		if !item.IsParent {
-			ps.Selected[item.Path] = struct{}{}
+			ps.Selected[item.Path] = item
 		}
 	}
 }

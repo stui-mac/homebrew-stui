@@ -48,3 +48,11 @@ func TestMain_VersionFlag(t *testing.T) {
 		t.Errorf("expected version output to contain 'stui v0.1.0', got %q", string(out))
 	}
 }
+
+func TestMain_EditorFlagExposed(t *testing.T) {
+	cmd := exec.Command("go", "run", ".", "--help")
+	out, _ := cmd.CombinedOutput()
+	if !strings.Contains(string(out), "-editor") || !strings.Contains(string(out), "-e ") {
+		t.Errorf("expected -editor/-e flags in help output, got %q", string(out))
+	}
+}
