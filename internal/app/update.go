@@ -256,9 +256,24 @@ func (m *AppModel) delegateToScreen(msg tea.Msg) []tea.Cmd {
 
 	switch m.ActiveScreen {
 	case ScreenHostList:
+		// While the Port Forwards tab is active, esc/q closes the embedded
+		// view (the host list then falls back to its Hosts tab). Send the
+		// user back to that host's SSH session tab instead, so the forwards
+		// tab behaves like the other per-session screens; the Hosts-tab
+		// fallback stands when no SSH session tab exists.
+		wasForwards := m.ActiveTabType == TabTypeForwards && m.HostList.ActiveTab() == hostlist.TabForwards
+		fwAlias, _ := m.connectedForwardHost()
 		var cmd tea.Cmd
 		m.HostList, cmd = m.HostList.Update(resized)
 		appendCmd(cmd)
+		if wasForwards && m.HostList.ActiveTab() != hostlist.TabForwards {
+			for _, t := range m.Tabs() {
+				if t.Type == TabTypeSSHSession && t.Host == fwAlias {
+					appendCmd(m.SwitchToTab(t))
+					break
+				}
+			}
+		}
 
 	case ScreenConnecting:
 		var cmd tea.Cmd
@@ -1280,8 +1295,12 @@ func (m *AppModel) globalKeyMsg(msg tea.KeyMsg) (tea.Cmd, bool) {
 		return tea.Quit, true
 
 	case "q":
-		// On the Port Forwards tab "q" means "back to hosts" (handled by
-		// the host list); quitting stays available everywhere else.
+		// "q" is not a global binding: it only quits from the Hosts and
+		// Keys tabs (QuitTab). Everywhere else it means "back" and is owned
+		// by the active screen — session hub (BackToList), SFTP (SFTPClose),
+		// and the Port Forwards rule list (which returns to the host's SSH
+		// tab, see delegateToScreen) — so the key falls through here
+		// untouched and is delegated.
 		if m.ActiveScreen == ScreenHostList && !m.HostList.IsDialogOpen() && !forwardsTab {
 			_ = m.Shutdown()
 			return tea.Quit, true

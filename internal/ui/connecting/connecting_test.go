@@ -64,19 +64,15 @@ func TestConnectingModel_CancelKeyFallback(t *testing.T) {
 	}
 }
 
-func TestConnectingModel_QuitKeyCancels(t *testing.T) {
-	// On the connecting screen q means "back to hosts" (cancel), not quit.
+func TestConnectingModel_QuitKeyIgnored(t *testing.T) {
+	// "q" is not a global binding and the connecting screen is not one of
+	// the tabs where it applies, so q must be ignored here (esc/ctrl+c cancel).
 	host := sshconfig.HostEntry{Alias: "bastion"}
 	m := New(host, 80, 24)
 
-	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-	if cmd == nil {
-		t.Fatal("expected cancel cmd on q")
-	}
-	msg := cmd()
-	cancelMsg, ok := msg.(CancelConnectMsg)
-	if !ok || cancelMsg.Host != "bastion" {
-		t.Fatalf("expected CancelConnectMsg for bastion, got %#v", msg)
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if cmd != nil {
+		t.Fatalf("expected q to be ignored on connecting screen, got cmd %#v", cmd)
 	}
 }
 

@@ -335,7 +335,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 	// 1b. The Port Forwarding tab owns all input while active: keys go to
 	// the embedded forwarding view (including Tab, which navigates its form
-	// fields), esc/q (IsClosed) returns to the Hosts tab.
+	// fields), esc/q (IsClosed) closes the view; the host list falls back to
+	// the Hosts tab and the app layer redirects to the host's SSH tab.
 	if m.activeTab == TabForwards {
 		if keyMsg, ok := msg.(tea.KeyMsg); ok {
 			// 'r' reloads the config — but only outside the add/edit form,

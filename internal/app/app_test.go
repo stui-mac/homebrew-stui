@@ -1197,32 +1197,25 @@ func TestAppModel_ConnectAbortAndHangup(t *testing.T) {
 		t.Errorf("expected toast to mention the error, got %q", app.ToastMessage)
 	}
 
-	// 3. q on the connecting screen cancels the attempt.
+	// 3. q is not a global binding: on the connecting screen it must be
+	// ignored (the attempt stays alive, no cmd returned).
 	connect()
 	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-	if cmd == nil {
-		t.Fatal("expected cancel cmd for q on connecting screen")
+	if cmd != nil {
+		t.Fatalf("expected q to be ignored on connecting screen, got cmd %#v", cmd)
 	}
-	cancelMsg, ok := cmd().(connecting.CancelConnectMsg)
-	if !ok || cancelMsg.Host != "prod-server" {
-		t.Fatalf("expected CancelConnectMsg for prod-server, got %#v", cmd())
+	if app.ActiveScreen != ScreenConnecting {
+		t.Fatalf("expected to stay on ScreenConnecting after q, got %d", app.ActiveScreen)
 	}
-	_, cmd = app.Update(cancelMsg)
-	if app.ActiveScreen != ScreenHostList {
-		t.Fatalf("expected ScreenHostList after cancel, got %d", app.ActiveScreen)
-	}
-	if cmd == nil {
-		t.Fatal("expected async master-stop cmd from CancelConnectMsg")
-	}
-	_ = cmd() // run the async stop so it doesn't leak
 
-	// 4. esc still cancels too.
+	// 4. esc cancels the attempt.
 	connect()
 	_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if cmd == nil {
 		t.Fatal("expected cancel cmd for esc on connecting screen")
 	}
-	if cancelMsg, ok := cmd().(connecting.CancelConnectMsg); !ok || cancelMsg.Host != "prod-server" {
+	cancelMsg, ok := cmd().(connecting.CancelConnectMsg)
+	if !ok || cancelMsg.Host != "prod-server" {
 		t.Fatalf("expected CancelConnectMsg for prod-server from esc, got %#v", cmd())
 	}
 	_, cmd = app.Update(cancelMsg)

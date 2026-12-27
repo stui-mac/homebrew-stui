@@ -85,7 +85,7 @@ func TestFooterOrderConsistentAcrossTabs(t *testing.T) {
 	m.SetState(ScreenForwards)
 	v = m.View()
 	requireAfter(t, v, "establish/cancel", "switch tab")
-	requireAfter(t, v, "switch tab", "back to hosts")
+	requireAfter(t, v, "switch tab", "back")
 
 	// SFTP tab: pane navigation (the section leader), then actions, then
 	// close/back last.

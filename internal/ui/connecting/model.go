@@ -135,7 +135,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 
 		switch msg.String() {
-		case "esc", "q", "ctrl+c":
+		case "esc", "ctrl+c":
 			// Fallback only while no terminal is attached yet (terminal
 			// startup failed or is still pending): abort the attempt.
 			return m, func() tea.Msg {

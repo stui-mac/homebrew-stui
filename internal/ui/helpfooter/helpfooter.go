@@ -34,6 +34,11 @@ type KeyMap struct {
 	Quit key.Binding
 	Help key.Binding
 
+	// Per-tab quit: "q" closes the app from the Hosts and Keys tabs only;
+	// on every other screen q means "back" (see BackToList, SFTPClose,
+	// and the forwards list view).
+	QuitTab key.Binding
+
 	// HostList & Key Management
 	Up           key.Binding
 	Down         key.Binding
@@ -113,8 +118,9 @@ type KeyMap struct {
 // DefaultKeyMap returns the standard key bindings.
 func DefaultKeyMap() KeyMap {
 	return KeyMap{
-		Quit:         key.NewBinding(key.WithKeys("ctrl+c", "q"), key.WithHelp("q", "quit")),
+		Quit:         key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "quit")),
 		Help:         key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "toggle help")),
+		QuitTab:      key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
 		Up:           key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:         key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Filter:       key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "filter")),
@@ -137,14 +143,14 @@ func DefaultKeyMap() KeyMap {
 		FwdDelete:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete rule")),
 		FwdOnLogin: key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "on-login")),
 		FwdToggle:  key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "establish/cancel")),
-		FwdBack:    key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to hosts")),
+		FwdBack:    key.NewBinding(key.WithKeys("esc", "q"), key.WithHelp("esc/q", "back")),
 
 		FwdField:    key.NewBinding(key.WithKeys("tab", "up", "down"), key.WithHelp("tab/↑/↓", "field")),
 		FwdToggleK:  key.NewBinding(key.WithKeys("left", "right"), key.WithHelp("←/→", "toggle")),
 		FwdSave:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save rule")),
 		FwdFormBack: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 
-		CancelConnect: key.NewBinding(key.WithKeys("esc", "q", "ctrl+c"), key.WithHelp("ctrl+c", "interrupt")),
+		CancelConnect: key.NewBinding(key.WithKeys("esc", "ctrl+c"), key.WithHelp("ctrl+c", "interrupt")),
 		ScrollLogs:    key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "scroll")),
 
 		OpenShell:    key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "shell")),
@@ -279,7 +285,7 @@ func (k KeyMap) category(b key.Binding) footerCategory {
 	switch {
 	case same(k.Help):
 		return catHelp
-	case same(k.Quit):
+	case same(k.Quit), same(k.QuitTab):
 		return catQuit
 	case same(k.SwitchTab), same(k.NextAction), same(k.ScrollLogs):
 		return catNav
@@ -341,9 +347,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 func (m Model) ShortHelp() []key.Binding {
 	switch m.activeState {
 	case ScreenHostList:
-		return m.ordered(m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit)
+		return m.ordered(m.keys.Connect, m.keys.SwitchTab, m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit, m.keys.QuitTab)
 	case ScreenKeyList:
-		return m.ordered(m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit)
+		return m.ordered(m.keys.SwitchTab, m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey, m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit, m.keys.QuitTab)
 	case ScreenForwards:
 		// No Help/Quit bindings here: on this tab "h" is reserved for text
 		// input and "q" means "back" (list mode) or nothing (form mode) —
@@ -460,13 +466,13 @@ func (m Model) FullHelp() [][]key.Binding {
 		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Up, m.keys.Down, m.keys.Connect, m.keys.SwitchTab},
 			{m.keys.AddHost, m.keys.EditHost, m.keys.PickIdentity, m.keys.DeleteHost},
-			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
+			{m.keys.Filter, m.keys.ReloadConf, m.keys.QuitTab, m.keys.Help, m.keys.Quit},
 		})
 	case ScreenKeyList:
 		return m.keys.orderedRows([][]key.Binding{
 			{m.keys.Up, m.keys.Down, m.keys.SwitchTab},
 			{m.keys.GenKey, m.keys.CopyKey, m.keys.ImportKey, m.keys.ViewKey, m.keys.AgentAdd, m.keys.DeleteKey},
-			{m.keys.Filter, m.keys.ReloadConf, m.keys.Help, m.keys.Quit},
+			{m.keys.Filter, m.keys.ReloadConf, m.keys.QuitTab, m.keys.Help, m.keys.Quit},
 		})
 	case ScreenForwards:
 		return m.keys.orderedRows([][]key.Binding{
