@@ -9,8 +9,12 @@ stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://f
 - **Host management from `~/.ssh/config`** — parses, validates, and lints your SSH config; browse hosts with fuzzy-style filtering.
 - **Reliable multiplexed connections** — each stui instance maintains one OpenSSH `ControlMaster` connection over a per-user control socket (`/tmp/stui-<uid>/`), which both the shell and the SFTP session share for fast, resilient reconnects.
 - **Full-screen shell handoff** — interactive shells take over the terminal directly (`tea.ExecProcess`), so `vim`, `tmux`, `htop`, and other TUI apps work natively with zero emulation overhead.
-- **Integrated SFTP browser** — dual-pane file transfer manager (list, upload, download, navigate), sharing the same multiplexed connection as your shell.
-- **Port forwarding** — per-host local (`-L`) and remote (`-R`) forwarding rules with an optional *on login* flag: on-login rules ride the master connection, the rest can be established or cancelled at runtime from the Port Forwards tab.
+- **Integrated SFTP browser** — dual-pane file manager sharing the multiplexed connection: upload, download, mkdir, rename, delete, chmod/chown, plus in-pane **copy** (`c`) and **move** (`v`) with recursive directory support and overwrite confirmation, and **remote editing** (`e`) that downloads a file to your terminal editor of choice and uploads it back automatically when changed.
+- **Port forwarding** — per-host local (`-L`), remote (`-R`), and dynamic SOCKS proxy (`-D`) forwarding rules with an optional *on login* flag: on-login rules ride the master connection, the rest can be established or cancelled at runtime from the Port Forwards tab.
+- **Auto reconnect** — a supervisor watches the master connection and reconnects automatically when it drops; on revival stui restores on-login and runtime forwards, re-opens SFTP, and runs the host's `StuiRestore` command.
+- **Known-host awareness** — hosts are classified as known/new/changed before connecting: first connects go through an in-TUI fingerprint dialog, changed keys are surfaced with a recovery path, and known-host entries can be managed from the host list (`k`). Advisory by default — OpenSSH's own `StrictHostKeyChecking` still enforces.
+- **Secret hygiene** — debug logs pass through a redaction writer (no passphrases, key material, or tokens ever hit disk), and sensitive clipboard copies auto-clear after a TTL.
+- **Persistent preferences** — your SFTP editor choice is remembered in `<configdir>/stui/settings.json` (JSON, human-inspectable) and can be set or overwritten up front with the `-editor` / `-e` flag.
 - **Key management** — generate keys, view/copy public keys, import keys from your Yubikey, assign keys to hosts, and delete keys, all from the UI.
 - **Hardware security keys** — FIDO2/YubiKey support via OpenSSH's `ssh-sk-helper`, including a key-import dialog.
 - **OpenSSH discovery** — uses Homebrew's keg-only `openssh` when available, then falls back to the system OpenSSH; nothing is added to your `PATH`.
@@ -109,8 +113,22 @@ stui [flags] [host]
 |------|-------------|
 | `-version`, `-v` | Print version information and exit |
 | `-debug`, `-d` | Enable debug logging to `stui-debug.log` |
+| `-editor`, `-e` | Set or overwrite the SFTP editor preference (e.g. `nvim`, `vim`, `nano`); persisted immediately |
 
 Provide an optional host alias (as defined in `~/.ssh/config`) to connect immediately on launch; otherwise you start at the interactive host list.
+
+```sh
+stui -e nvim                 # remember nvim as the SFTP editor, then start normally
+stui -editor nano myhost     # overwrite the editor preference and connect to myhost
+```
+
+Settings live in `<configdir>/stui/settings.json` (override the location with
+`STUI_SETTINGS`, mirroring the `STUI_HOME` convention). On the first remote
+edit (`e` in the SFTP browser) stui offers a picker listing only the editors
+actually found on your `PATH` (`vim`, `nvim`, `nano`, `emacs -nw`, `vi`, plus
+`$VISUAL`/`$EDITOR` as custom candidates); the choice is saved and reused on
+later edits. If a saved editor disappears from `PATH`, stui falls back to the
+first editor it finds and tells you.
 
 The UI is fully keyboard-driven — a help footer at the bottom of every screen shows the available bindings (switch tabs, create/edit/delete hosts, generate or import keys, connect, quit, and more).
 
@@ -119,14 +137,19 @@ The UI is fully keyboard-driven — a help footer at the bottom of every screen 
 ```
 cmd/stui/            Entry point: flags, logging, signal handling, Bubble Tea bootstrap
 internal/
-  app/               Top-level application model, state machine, view routing, and runtime port-forward actions
+  app/               Top-level application model, state machine, view routing, runtime port-forward actions,
+                     auto-reconnect revival, and known-host key dialogs
   bundle/            Discovery/validation of OpenSSH binaries (bundled or system)
+  clipboard/         Clipboard writes with secret-hygiene rules (OSC 52 + native, auto-clear TTL)
+  logredact/         Redaction writer keeping secrets out of debug logs
+  prefs/             Persistent user settings (<configdir>/stui/settings.json) and editor discovery
+  knownhosts/        known_hosts parsing, mutation, and extra-hosts support
   ssh/
-    forward/         Runtime port-forward lifecycle (establish/cancel local -L and remote -R rules)
-    master/          ControlMaster session lifecycle, multiplexing, and liveness watcher
+    forward/         Runtime port-forward lifecycle (local -L, remote -R, dynamic SOCKS -D)
+    master/          ControlMaster session lifecycle, multiplexing, liveness watcher, and reconnect supervisor
     shell/           Shell command construction (full-screen handoff, tmux integration)
     socket/          Control-socket path management (macOS length limits, liveness)
-  sshconfig/         ~/.ssh/config parsing, validation, alias saving, and linting
+  sshconfig/         ~/.ssh/config parsing, validation, alias saving, forward rules, and linting
   sshkey/            Key generation, listing, and inspection
   auth/
     memzero/         Secure zeroing of sensitive buffers
@@ -137,9 +160,9 @@ internal/
   ui/
     hostlist/        Host & key list views and dialogs (host form, key gen/import, delete)
     sessionhub/      Connection status dashboard (shell / sftp / disconnect)
-    forwardview/     Port Forwards tab (list, add, and cancel -L/-R rules at runtime)
+    forwardview/     Port Forwards tab (list, add, and cancel -L/-R/-D rules at runtime)
     shellrunner/     Embedded terminal + process handoff, OSC 52 clipboard, tmux mode
-    sftpview/        SFTP browser UI with transfer queue dialog
+    sftpview/        SFTP browser UI: transfer queue, copy/move, and remote-edit flow
     connecting/      Connection status screen
     helpfooter/      Context-sensitive keybinding footer
     theme/           Styling
