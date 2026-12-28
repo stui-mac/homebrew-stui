@@ -20,10 +20,16 @@ import (
 
 var (
 	warningBannerStyle = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#FFAF00")).
-		Background(lipgloss.Color("#3A2A00")).
-		Padding(0, 1).
-		MarginBottom(1)
+				Foreground(lipgloss.Color("#FFAF00")).
+				Background(lipgloss.Color("#3A2A00")).
+				Padding(0, 1).
+				MarginBottom(1)
+
+	// configPathStyle renders the "which SSH config is loaded" line in the
+	// Hosts tab so a custom config (set via -config/-c) is always visible.
+	configPathStyle = lipgloss.NewStyle().
+			Foreground(theme.ColorMuted).
+			Padding(0, 1)
 )
 
 // Tab represents the active management tab.
@@ -797,6 +803,10 @@ func (m Model) View() string {
 	// 3. Render Active Tab Content
 	switch m.activeTab {
 	case TabHosts:
+		if m.configPath != "" {
+			view.WriteString(configPathStyle.Render("SSH config: " + sshkey.TildePath(m.configPath)))
+			view.WriteString("\n")
+		}
 		view.WriteString(m.hostList.View())
 	case TabKeys:
 		view.WriteString(m.keyList.View())

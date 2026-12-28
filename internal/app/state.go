@@ -32,6 +32,11 @@ type AppConfig struct {
 	// Editor overrides the persisted editor preference at startup (the
 	// -editor/-e command-line flag); empty means "keep whatever is saved".
 	Editor string
+	// SSHConfigPath overrides the SSH config file stui uses (the -config/-c
+	// command-line flag). When set it replaces the persisted preference and
+	// is saved back to settings; otherwise the persisted preference (if any)
+	// wins over the built-in default. Empty means "use preference/default".
+	SSHConfigPath string
 }
 
 // ServerSession holds all session, model, and client states for a connected host.

@@ -26,6 +26,7 @@ import (
 	"stui/internal/ssh/shell"
 	"stui/internal/ssh/socket"
 	"stui/internal/sshconfig"
+	"stui/internal/sshkey"
 
 	"stui/internal/ui/connecting"
 	"stui/internal/ui/helpfooter"
@@ -171,12 +172,32 @@ func (s *tokenScanner) Feed(p []byte) bool {
 // startup warning toast (surfaced by Init), and a missing OpenSSH bundle
 // falls back to the system ssh on PATH.
 func New(cfg AppConfig) *AppModel {
-	if cfg.ConfigPath == "" {
-		cfg.ConfigPath = sshconfig.DefaultConfigPath()
-	}
-
 	if cfg.Version == "" {
 		cfg.Version = "v0.1.0"
+	}
+
+	// Prefs are loaded once here: the -config/-c flag overrides the persisted
+	// SSH config path (and is written back to disk right away), while the
+	// persisted value (if any) wins over the built-in default.
+	userPrefs := prefs.Load()
+	if cfg.SSHConfigPath != "" {
+		if expanded, err := sshkey.ExpandPath(cfg.SSHConfigPath); err == nil {
+			cfg.SSHConfigPath = expanded
+		} else {
+			log.Printf("[app] -config %q could not be expanded: %v", cfg.SSHConfigPath, err)
+		}
+		userPrefs.SSHConfigPath = cfg.SSHConfigPath
+		if err := userPrefs.Save(); err != nil {
+			log.Printf("[app] failed to persist -config override: %v", err)
+		} else {
+			log.Printf("[app] SSH config path set to %q via -config flag", cfg.SSHConfigPath)
+		}
+		cfg.ConfigPath = cfg.SSHConfigPath
+	} else if cfg.ConfigPath == "" && userPrefs.SSHConfigPath != "" {
+		cfg.ConfigPath = userPrefs.SSHConfigPath
+	}
+	if cfg.ConfigPath == "" {
+		cfg.ConfigPath = sshconfig.DefaultConfigPath()
 	}
 
 	log.Printf("[app] Initializing stui (configPath=%q, bundlePath=%q, targetHost=%q)", cfg.ConfigPath, cfg.BundlePath, cfg.TargetHost)
@@ -193,7 +214,6 @@ func New(cfg AppConfig) *AppModel {
 	// value replaces whatever is saved and is written back to disk right
 	// away. An unknown id is still stored — the SFTP editor picker falls
 	// back gracefully if it never matches an installed editor.
-	userPrefs := prefs.Load()
 	editorWarn := ""
 	if cfg.Editor != "" {
 		userPrefs.Editor = cfg.Editor

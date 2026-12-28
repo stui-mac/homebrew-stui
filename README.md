@@ -14,7 +14,7 @@ stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://f
 - **Auto reconnect** — a supervisor watches the master connection and reconnects automatically when it drops; on revival stui restores on-login and runtime forwards, re-opens SFTP, and runs the host's `StuiRestore` command.
 - **Known-host awareness** — hosts are classified as known/new/changed before connecting: first connects go through an in-TUI fingerprint dialog, changed keys are surfaced with a recovery path, and known-host entries can be managed from the host list (`k`). Advisory by default — OpenSSH's own `StrictHostKeyChecking` still enforces.
 - **Secret hygiene** — debug logs pass through a redaction writer (no passphrases, key material, or tokens ever hit disk), and sensitive clipboard copies auto-clear after a TTL.
-- **Persistent preferences** — your SFTP editor choice is remembered in `<configdir>/stui/settings.json` (JSON, human-inspectable) and can be set or overwritten up front with the `-editor` / `-e` flag.
+- **Persistent preferences** — your SFTP editor choice and custom SSH config file are remembered in `<configdir>/stui/settings.json` (JSON, human-inspectable) and can be set or overwritten up front with the `-editor` / `-e` and `-config` / `-c` flags.
 - **Key management** — generate keys, view/copy public keys, import keys from your Yubikey, assign keys to hosts, and delete keys, all from the UI.
 - **Hardware security keys** — FIDO2/YubiKey support via OpenSSH's `ssh-sk-helper`, including a key-import dialog.
 - **OpenSSH discovery** — uses Homebrew's keg-only `openssh` when available, then falls back to the system OpenSSH; nothing is added to your `PATH`.
@@ -114,12 +114,14 @@ stui [flags] [host]
 | `-version`, `-v` | Print version information and exit |
 | `-debug`, `-d` | Enable debug logging to `stui-debug.log` |
 | `-editor`, `-e` | Set or overwrite the SFTP editor preference (e.g. `nvim`, `vim`, `nano`); persisted immediately |
+| `-config`, `-c` | Set or overwrite the SSH config file stui uses (e.g. `~/.ssh/config`); persisted immediately |
 
 Provide an optional host alias (as defined in `~/.ssh/config`) to connect immediately on launch; otherwise you start at the interactive host list.
 
 ```sh
 stui -e nvim                 # remember nvim as the SFTP editor, then start normally
 stui -editor nano myhost     # overwrite the editor preference and connect to myhost
+stui -c ~/.ssh/config         # use a custom SSH config file, remembered on every launch
 ```
 
 Settings live in `<configdir>/stui/settings.json` (override the location with

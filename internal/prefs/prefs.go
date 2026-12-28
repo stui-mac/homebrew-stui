@@ -30,6 +30,9 @@ const settingsFileName = "settings.json"
 type Prefs struct {
 	// Editor is the preferred terminal editor's ID (see editor.go), e.g. "nvim".
 	Editor string `json:"editor,omitempty"`
+	// SSHConfigPath is the SSH config file stui should use, set via the
+	// -config/-c flag. Empty means sshconfig.DefaultConfigPath().
+	SSHConfigPath string `json:"sshConfigPath,omitempty"`
 }
 
 // Path returns the settings file location. STUI_SETTINGS wins when set;

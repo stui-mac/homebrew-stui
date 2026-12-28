@@ -13,7 +13,6 @@ import (
 
 	"stui/internal/app"
 	"stui/internal/logredact"
-	"stui/internal/sshconfig"
 )
 
 var Version = "v0.1.0"
@@ -26,6 +25,7 @@ func main() {
 		showVersion bool
 		debugLog    bool
 		editorFlag  string
+		configFlag  string
 	)
 
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
@@ -34,6 +34,8 @@ func main() {
 	flag.BoolVar(&debugLog, "d", false, "Enable debug logging (shorthand)")
 	flag.StringVar(&editorFlag, "editor", "", "Set or overwrite the SFTP editor preference (e.g. nvim, vim, nano)")
 	flag.StringVar(&editorFlag, "e", "", "Set or overwrite the SFTP editor preference (shorthand)")
+	flag.StringVar(&configFlag, "config", "", "Set or overwrite the SSH config file stui uses (e.g. ~/.ssh/config, saved as a preference)")
+	flag.StringVar(&configFlag, "c", "", "Set or overwrite the SSH config file stui uses (shorthand)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [host]\n\n", os.Args[0])
@@ -50,8 +52,6 @@ func main() {
 		log.SetOutput(io.Discard)
 	}
 
-	configPath := sshconfig.DefaultConfigPath()
-
 	// Setup debug logging if requested. All debug output passes through a
 	// redaction writer: stui-debug.log must never contain secrets (passphrases,
 	// key material, tokens) even with -debug on. Redaction is always on; there
@@ -61,7 +61,7 @@ func main() {
 		if err == nil {
 			defer f.Close()
 			log.SetOutput(logredact.NewWriter(f))
-			log.Printf("stui started (version=%s, configPath=%q, bundlePath=%q)", Version, configPath, bundlePath)
+			log.Printf("stui started (version=%s, configFlag=%q, bundlePath=%q)", Version, configFlag, bundlePath)
 		} else {
 			fmt.Fprintf(os.Stderr, "Warning: failed to initialize debug log: %v\n", err)
 		}
@@ -84,12 +84,12 @@ func main() {
 
 	// 3. Initialize application model
 	cfg := app.AppConfig{
-		ConfigPath: configPath,
-		BundlePath: bundlePath,
-		Version:    Version,
-		Debug:      debugLog,
-		TargetHost: targetHost,
-		Editor:     editorFlag,
+		BundlePath:    bundlePath,
+		Version:       Version,
+		Debug:         debugLog,
+		TargetHost:    targetHost,
+		Editor:        editorFlag,
+		SSHConfigPath: configFlag,
 	}
 
 	appModel := app.New(cfg)
