@@ -18,7 +18,7 @@ import (
 // Known-hosts awareness (TASK-known-hosts-awareness): stui classifies hosts
 // as known/new/changed before connecting, gates first connects behind an
 // in-TUI fingerprint dialog, catches changed-key failures post-hoc from the
-// OpenSSH banner, and lets the user manage entries from the host list ("k").
+// OpenSSH banner, and lets the user manage entries from the host list ("o").
 //
 // The mode is advisory by default: OpenSSH keeps doing the actual enforcement
 // with its own configured StrictHostKeyChecking; stui's dialogs only add

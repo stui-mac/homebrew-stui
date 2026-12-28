@@ -145,7 +145,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 			key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit host")),
 			key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "pick identity")),
 			key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete host")),
-			key.NewBinding(key.WithKeys("k"), key.WithHelp("k", "known hosts")),
+			key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "known hosts")),
 			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch tab")),
 			key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reload")),
 			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "cancel reconnect")),
@@ -187,6 +187,7 @@ func New(hosts []sshconfig.HostEntry, configPath string, width, height int) Mode
 		width:        width,
 		height:       height,
 	}
+	m.resizeLists()
 
 	return m
 }
@@ -209,6 +210,7 @@ func (m *Model) SetActiveTab(tab Tab) {
 	if tab == TabForwards {
 		m.syncForwardsView()
 	}
+	m.resizeLists()
 }
 
 // IsDialogOpen reports whether any modal dialog is currently active.
@@ -386,6 +388,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			if model.IsClosed() {
 				m.forwardsView = nil
 				m.activeTab = TabHosts
+				m.resizeLists()
 				return m, nil
 			}
 			return m, cmd
@@ -417,6 +420,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			} else {
 				m.activeTab = TabHosts
 			}
+			m.resizeLists()
 			return m, nil
 
 		case "r":
@@ -463,7 +467,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 					return m, nil
 				}
 
-			case "k":
+			case "o":
 				// Open the known_hosts entry manager for the selected host.
 				if item, ok := m.hostList.SelectedItem().(HostItem); ok {
 					return m.OpenKnownHostsDialogFor(item.Host)
@@ -1096,17 +1100,29 @@ func (m *Model) SetKeys(keys []sshkey.SSHKey) {
 func (m *Model) SetSize(width, height int) {
 	m.width = width
 	m.height = height
-	listH := height
+	m.resizeLists()
+}
+
+// resizeLists (re)applies the current geometry to the embedded lists. The
+// content area receives the full tab height, so every chrome line rendered
+// above the list in View (the warnings banner, the Hosts tab's config path
+// line) must be subtracted here or the view overflows the terminal and the
+// header tab bar scrolls out of sight.
+func (m *Model) resizeLists() {
+	listH := m.height
 	if len(m.warnings) > 0 {
-		listH -= 1
+		listH--
+	}
+	if m.activeTab == TabHosts && m.configPath != "" {
+		listH--
 	}
 	if listH < 4 {
 		listH = 4
 	}
-	m.hostList.SetSize(width, listH)
-	m.keyList.SetSize(width, listH)
+	m.hostList.SetSize(m.width, listH)
+	m.keyList.SetSize(m.width, listH)
 	if m.forwardsView != nil {
-		m.forwardsView.SetSize(width, listH)
+		m.forwardsView.SetSize(m.width, listH)
 	}
 }
 
