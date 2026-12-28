@@ -339,12 +339,12 @@ jobs:
             git push
           fi
   build-pages-site:
-    name: Assemble Pages Site (dnf + APT repositories)
+    name: Assemble Pages Site (dnf + apt repositories)
     needs: [prepare, build-rpm, build-deb]
     runs-on: ubuntu-latest
     env:
-      APT_SIGNING_PRIVATE_KEY: ${{ secrets.APT_SIGNING_PRIVATE_KEY }}
-      APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+      apt_SIGNING_PRIVATE_KEY: ${{ secrets.apt_SIGNING_PRIVATE_KEY }}
+      apt_SIGNING_PASSPHRASE: ${{ secrets.apt_SIGNING_PASSPHRASE }}
     steps:
       - name: Download RPM artifacts
         uses: actions/download-artifact@v4
@@ -381,7 +381,7 @@ jobs:
           enabled=1
           REPO
 
-      - name: Assemble APT repository
+      - name: Assemble apt repository
         run: |
           set -eu
           BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
@@ -412,21 +412,21 @@ jobs:
           mv /tmp/apt-release dists/stable/Release
           cd ..
 
-      - name: Sign APT repository
+      - name: Sign apt repository
         run: |
           set -eu
-          if [ -z "$APT_SIGNING_PRIVATE_KEY" ]; then
-            echo "::warning::APT_SIGNING_PRIVATE_KEY secret not set - publishing UNSIGNED APT repository. Users must add [trusted=yes] to their sources entry."
-            echo "APT repository is **unsigned** (no \`APT_SIGNING_PRIVATE_KEY\` secret). Add the secret and re-run to publish a signed repo." >> $GITHUB_STEP_SUMMARY
+          if [ -z "$apt_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::apt_SIGNING_PRIVATE_KEY secret not set - publishing UNSIGNED apt repository. Users must add [trusted=yes] to their sources entry."
+            echo "apt repository is **unsigned** (no \`apt_SIGNING_PRIVATE_KEY\` secret). Add the secret and re-run to publish a signed repo." >> $GITHUB_STEP_SUMMARY
             exit 0
           fi
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
           GPG_OPTS=(--batch --yes)
-          if [ -n "$APT_SIGNING_PASSPHRASE" ]; then
-            GPG_OPTS+=(--pinentry-mode loopback --passphrase "$APT_SIGNING_PASSPHRASE")
+          if [ -n "$apt_SIGNING_PASSPHRASE" ]; then
+            GPG_OPTS+=(--pinentry-mode loopback --passphrase "$apt_SIGNING_PASSPHRASE")
           fi
-          printf '%s' "$APT_SIGNING_PRIVATE_KEY" | gpg "${GPG_OPTS[@]}" --import
+          printf '%s' "$apt_SIGNING_PRIVATE_KEY" | gpg "${GPG_OPTS[@]}" --import
           KEYID=$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')
           REL=site/dists/stable/Release
           gpg "${GPG_OPTS[@]}" -u "$KEYID" --armor --detach-sign -o "$REL.gpg" "$REL"
