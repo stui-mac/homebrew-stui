@@ -19,6 +19,14 @@ stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://f
 - **Hardware security keys** — FIDO2/YubiKey support via OpenSSH's `ssh-sk-helper`, including a key-import dialog.
 - **OpenSSH discovery** — uses Homebrew's keg-only `openssh` when available, then falls back to the system OpenSSH; nothing is added to your `PATH`.
 
+## Screenshots
+
+![List of host configurations](/img/hostconfig.png)
+
+![Master connection view of a host](/img/masterconnection.png)
+
+![SFTP view](/img/sftp.png)
+
 ## Requirements
 
 - macOS (arm64) or Linux (RPM packages for `x86_64` / `aarch64`)
