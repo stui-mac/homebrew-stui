@@ -4,6 +4,10 @@
 
 stui drives a standard OpenSSH client — via the Homebrew [`openssh`](https://formulae.brew.sh/formula/openssh) dependency when installed with Homebrew, or any OpenSSH on your `PATH` — and locates its `ssh-sk-helper` automatically, giving it first-class **FIDO2/YubiKey** security-key support without touching or shadowing your system's SSH installation.
 
+## Acknowledgements
+
+[LJMunt](https://github.com/LJMunt) for testing the software, giving feedback and providing screenshots.
+
 ## Features
 
 - **Host management from `~/.ssh/config`** — parses, validates, and lints your SSH config; browse hosts with fuzzy-style filtering.
